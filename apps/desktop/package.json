@@ -40,7 +40,7 @@
     "uiohook-napi": "^1.5.5"
   },
   "devDependencies": {
-    "@axe-core/playwright": "^4.14.0",
+    "@axe-core/playwright": "^4.14.1",
     "@bufbuild/protobuf": "^2.17.0",
     "@calaba/protocol": "workspace:*",
     "@calaba/wiki-doc": "workspace:*",
@@ -87,7 +87,7 @@
     "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^5.1.0",
     "dompurify": "^3.5.0",
-    "electron": "44.11.4",
+    "electron": "44.11.6",
     "electron-builder": "^26.18.0",
     "electron-vite": "^6.0.0",
     "eslint": "^10.15.0",
@@ -98,7 +98,7 @@
     "jsdom": "^31.0.1",
     "livekit-client": "2.23.0",
     "livekit-server-sdk": "^2.20.1",
-    "lucide-react": "^1.79.0",
+    "lucide-react": "^1.80.0",
     "mailparser": "^3.15.0",
     "nodemailer": "^10.6.1",
     "opus-recorder": "8.0.5",
