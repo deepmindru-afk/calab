@@ -22,6 +22,7 @@ import type {
   AuthSession,
   IpcResult,
   LoginArgs,
+  LoginTwoFactorArgs,
   LogoutReason,
   PowerEvent,
   PttBinding,
@@ -98,7 +99,7 @@ function clear(reason: LogoutReason | null, preserveFlow = false): void {
 async function readError(res: Response): Promise<ApiErrorJson> {
   try {
     const b = (await res.json()) as Partial<ApiErrorJson>;
-    return { code: b.code ?? 'ERROR_CODE_UNSPECIFIED', message: b.message ?? res.statusText, ...(b.field ? { field: b.field } : {}), ...(typeof b.reason === 'string' && b.reason ? { reason: b.reason } : {}), status: res.status };
+    return { code: b.code ?? 'ERROR_CODE_UNSPECIFIED', message: b.message ?? res.statusText, ...(b.field ? { field: b.field } : {}), ...(typeof b.reason === 'string' && b.reason ? { reason: b.reason } : {}), ...(typeof b.twoFactorChallenge === 'string' && b.twoFactorChallenge ? { twoFactorChallenge: b.twoFactorChallenge } : {}), status: res.status };
   } catch {
     return { code: 'ERROR_CODE_UNSPECIFIED', message: res.statusText || `HTTP ${res.status}`, status: res.status };
   }
@@ -463,7 +464,7 @@ function info(): AppInfo {
   };
 }
 
-const settings = (): AppSettings => ({ serverUrl: location.origin, updateUrl: '', updateChannel: 'github', autostart: false, autoUpdate: false, autoCheckUpdates: false, closeToTray: false, monoTrayIcon: false, trayHintShown: false });
+const settings = (): AppSettings => ({ serverUrl: location.origin, updateUrl: '', updateChannel: 'github', autostart: false, autoUpdate: false, autoCheckUpdates: false, closeToTray: false, monoTrayIcon: false, confirmQuitInCall: true, trayHintShown: false });
 
 /**
  * Links on the web: https://<domain>/join/<code> (workspace invite) and https://<domain>/r/<code>
@@ -476,6 +477,9 @@ function takeDeepLink(): Promise<string | null> {
   // A wiki page (owner 14.10): /wiki/<page id>.
   const wiki = /^\/wiki\/([0-9a-fA-F-]{36})\/?$/.exec(location.pathname);
   if (wiki?.[1]) return Promise.resolve(`${location.origin}/wiki/${wiki[1]}`);
+  // A canvas (owner 23.10): /canvas/<item id> (`/c/<code>` is the public page, not this).
+  const canvas = /^\/canvas\/([0-9a-fA-F-]{36})\/?$/.exec(location.pathname);
+  if (canvas?.[1]) return Promise.resolve(`${location.origin}/canvas/${canvas[1]}`);
   // A Disk item (CBF-20): /disk/<item id>.
   const disk = /^\/disk\/([0-9a-fA-F-]{36})\/?$/.exec(location.pathname);
   if (disk?.[1]) return Promise.resolve(`${location.origin}/disk/${disk[1]}`);
@@ -578,6 +582,8 @@ export function createWebPlatform(): Platform {
         };
       },
       login: (a: LoginArgs) => authenticate('/api/auth/login', { email: a.email, password: a.password }),
+      // ADR-0178 §5: the refresh cookie is set only by this second step.
+      loginTwoFactor: (a: LoginTwoFactorArgs) => authenticate('/api/auth/login/two-factor', { challenge: a.challenge, code: a.code }),
       register: async (a: RegisterArgs) => {
         const attribution = storedAttribution();
         const r = await authenticate('/api/auth/register', {
@@ -716,7 +722,7 @@ export function createWebPlatform(): Platform {
     capture: {
       // The browser shows its own picker on getDisplayMedia().
       listSources: () => Promise.resolve([]),
-      selectSource: () => Promise.resolve(),
+      selectSource: () => Promise.resolve({ ok: true as const }),
     },
     ptt: {
       setBinding: (b) => {

@@ -1,5 +1,5 @@
 import * as Popover from '../../components/radix/popover';
-import { type BoardStatus, type EstimateScale, TaskPriority } from '@calaba/protocol';
+import { type BoardProject, type BoardStatus, type EstimateScale, TaskPriority } from '@calaba/protocol';
 import { Check, CircleSlash, Diamond, Plus, Send, UserRound } from 'lucide-react';
 import { useMemo, useRef, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
@@ -27,6 +27,8 @@ import { useToday } from '../calendar/MiniCalendar';
 import { doneType } from './model';
 import { Dot, PALETTE, PRIORITIES, PRIORITY_LABEL, PriorityIcon, StatusIcon, colorCss, formatDue } from './visuals';
 import { asEnum } from '../../lib/enums';
+import { sortedProjects } from '../../lib/boards/projects';
+import { ProjectIcon } from './ProjectIcon';
 
 /**
  * Property menus of a task (ADR-0042 §5, as in Linear): status, priority, assignees, labels,
@@ -82,6 +84,7 @@ export function ChoiceMenu({
   footer,
   emptyText,
   loading,
+  wrap = false,
   ...shell
 }: MenuShell & {
   groups: ReadonlyArray<PickerGroup<Choice>>;
@@ -97,6 +100,8 @@ export function ChoiceMenu({
   footer?: ReactNode;
   emptyText?: string;
   loading?: boolean;
+  /** Long names (tasks): the label wraps to two lines, the caption goes under it, the full text is the tooltip. */
+  wrap?: boolean;
 }): ReactNode {
   const [open, setOpen] = useOpen(shell);
   const input = useRef<HTMLInputElement>(null);
@@ -125,7 +130,7 @@ export function ChoiceMenu({
           onClick={(e) => e.stopPropagation()}
           onKeyDown={(e) => e.stopPropagation()}
           className="mat-popover anim-in z-[var(--z-modal-popover)] flex flex-col rounded-[var(--radius-card)] p-1.5"
-          style={{ width, maxHeight: 'var(--radix-popover-content-available-height)' }}
+          style={{ width: `min(${width}px, calc(100vw - 16px))`, maxHeight: 'var(--radix-popover-content-available-height)' }}
         >
           <PickerPanel<Choice>
             groups={groups}
@@ -145,11 +150,12 @@ export function ChoiceMenu({
             renderItem={(c, active) => (
               <>
                 {c.icon ? <span className="grid size-5 shrink-0 place-items-center">{c.icon}</span> : null}
-                <span className="flex min-w-0 flex-1 flex-col" {...(c.title ? { title: c.title } : {})}>
-                  <span className="truncate">{c.label}</span>
+                <span className="flex min-w-0 flex-1 flex-col" {...(c.title ? { title: c.title } : wrap ? { title: c.caption ? `${c.label} — ${c.caption}` : c.label } : {})}>
+                  <span className={wrap ? 'line-clamp-2 break-words' : 'truncate'}>{c.label}</span>
+                  {wrap && c.caption ? <span className={cx('truncate text-caption', active ? 'opacity-75' : 'text-muted')}>{c.caption}</span> : null}
                   {c.hint || c.matchedBy ? <span className={cx('truncate text-caption', active ? 'opacity-75' : 'text-muted')}>{c.hint || c.matchedBy}</span> : null}
                 </span>
-                {c.caption ? <span className={cx('shrink-0 text-caption', active ? 'opacity-75' : 'text-muted')}>{c.caption}</span> : null}
+                {c.caption && !wrap ? <span className={cx('shrink-0 text-caption', active ? 'opacity-75' : 'text-muted')}>{c.caption}</span> : null}
                 {c.note ? <span className={cx('shrink-0 text-caption tabular-nums', active ? 'opacity-75' : 'text-muted')}>{c.note}</span> : null}
                 {c.checked ? <Check className="size-3.5 shrink-0" aria-label={t('boards.selected')} /> : <span className="size-3.5 shrink-0" />}
                 {digits ? (
@@ -520,6 +526,25 @@ export function MilestoneMenu({ boardId, value, onPick, ...shell }: MenuShell & 
     [list, value, today],
   );
   return <ChoiceMenu {...shell} groups={groups} onPick={(c) => onPick(c.id)} placeholder={t('boards.menu.milestone')} label={t('boards.f.milestone')} testId="milestone-menu" />;
+}
+
+const NO_PROJECTS: readonly BoardProject[] = [];
+
+/** «Проект» of a task (ADR-0175): the board's projects by position, «Без проекта» first. */
+export function ProjectMenu({ boardId, value, onPick, ...shell }: MenuShell & { boardId: string; value: string; onPick: (id: string) => void }): ReactNode {
+  const list = useBoards(useShallow((s) => s.boards[boardId]?.projects ?? NO_PROJECTS));
+  const groups = useMemo(
+    () => [
+      { id: 'none', label: '', items: [{ id: '', search: [t('boards.noProject')], label: t('boards.noProject'), icon: <CircleSlash className="size-4 text-muted" />, checked: !value }] },
+      {
+        id: 'p',
+        label: '',
+        items: sortedProjects(list).map((p): Choice => ({ id: p.id, search: [p.name], label: p.name, icon: <ProjectIcon status={p.status} />, checked: p.id === value })),
+      },
+    ],
+    [list, value],
+  );
+  return <ChoiceMenu {...shell} groups={groups} onPick={(c) => onPick(c.id)} placeholder={t('boards.menu.project')} label={t('boards.f.project')} testId="project-menu" />;
 }
 
 /** An estimate as the board's scale shows it: «5 б.», «M» (ADR-0058 §3). */

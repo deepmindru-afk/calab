@@ -1,6 +1,6 @@
 import * as ContextMenu from '../../components/radix/context-menu';
-import { BoardFeature, type Task, BoardStatusType, TaskApprovalState } from '@calaba/protocol';
-import { AppWindow, CalendarClock, ChevronRight, Copy, CopyPlus, Diamond, GitFork, Link2, ListChecks, MessageSquare, Archive, UserPlus, SquareArrowOutUpRight, UserRound } from 'lucide-react';
+import { BoardFeature, BoardProjectStatus, type Task, BoardStatusType, TaskApprovalState } from '@calaba/protocol';
+import { AppWindow, CalendarClock, ChevronRight, Copy, CopyPlus, Diamond, GitFork, Link2, ListChecks, MessageSquare, Paperclip, Archive, UserPlus, SquareArrowOutUpRight, UserRound } from 'lucide-react';
 import { memo, useCallback, useMemo, useState, type DragEvent, type MouseEvent, type ReactNode } from 'react';
 import { Tip, cx } from '../../components/ui';
 import { t } from '../../i18n';
@@ -15,8 +15,10 @@ import { menuBox, menuItem, menuSeparator } from '../shell/menu';
 import { DRAG_USER, dragKind } from '../calendar/dragState';
 import { ApprovalTag } from './Approvals';
 import { GitBadge } from './GitLinks';
+import { ProjectIcon } from './ProjectIcon';
 import { AssigneeStack } from './AssigneeStack';
 import { LabelsOverflow, stopClick } from './LabelsOverflow';
+import { MARK_KINDS, MarkAsPicker, type MarkKind } from './MarkAsMenu';
 import { openInTab, tabClick } from './TaskTabs';
 import { AssigneeMenu, DateMenu, LabelMenu, PriorityMenu, StatusMenu, useToday } from './menus';
 import { doneType, hasBit, mayArchiveTask, mayEditTask, CREATE_TASKS, MANAGE_BOARD } from './model';
@@ -211,7 +213,14 @@ export const TaskCard = memo(function TaskCard({
         ) : null}
         {on(BoardFeature.CHECKLISTS) ? <ChecklistBadge id={id} /> : null}
         {on(BoardFeature.MILESTONES) ? <MilestoneBadge id={id} /> : null}
+        {on(BoardFeature.PROJECTS) ? <ProjectBadge boardId={boardId} id={id} /> : null}
         {on(BoardFeature.GIT_LINKS) ? <GitBadge id={id} /> : null}
+        {on(BoardFeature.ATTACHMENTS) && task.attachmentCount > 0 ? (
+          <span className="inline-flex h-5 items-center gap-1 px-1 text-micro tabular-nums text-muted" title={t('boards.files')} data-testid="card-files">
+            <Paperclip className="size-3" aria-hidden />
+            {task.attachmentCount}
+          </span>
+        ) : null}
         {on(BoardFeature.COMMENTS) && task.commentCount > 0 ? (
           <span className="inline-flex h-5 items-center gap-1 px-1 text-micro tabular-nums text-muted" title={t('boards.comments')}>
             <MessageSquare className="size-3" aria-hidden />
@@ -222,7 +231,17 @@ export const TaskCard = memo(function TaskCard({
     </article>
   );
 
-  return <TaskContextMenu task={task} canEdit={canEdit} canArchive={mayArchiveTask(task, perms, me)} manage={!scoped && hasBit(perms, MANAGE_BOARD)}>{card}</TaskContextMenu>;
+  return (
+    <TaskContextMenu
+      task={task}
+      canEdit={canEdit}
+      canArchive={mayArchiveTask(task, perms, me)}
+      manage={!scoped && hasBit(perms, MANAGE_BOARD)}
+      markReq={menuReq?.kind === 'markSub' ? { open: true, onOpenChange: (v) => !v && useBoardsUi.getState().closeMenu() } : null}
+    >
+      {card}
+    </TaskContextMenu>
+  );
 });
 
 /**
@@ -263,6 +282,23 @@ export const MilestoneBadge = memo(function MilestoneBadge({ id }: { id: string 
 });
 
 /**
+ * The card's project chip «◐ Инфраструктура» (ADR-0175): a leaf with primitive selectors — a
+ * project change or rename re-renders this chip, not the card.
+ */
+export const ProjectBadge = memo(function ProjectBadge({ boardId, id }: { boardId: string; id: string }): ReactNode {
+  const projectId = useBoards((s) => s.tasks[id]?.projectId ?? '');
+  const name = useBoards((s) => (projectId ? (s.boards[boardId]?.projects.find((p) => p.id === projectId)?.name ?? '') : ''));
+  const status = useBoards((s) => (projectId ? (s.boards[boardId]?.projects.find((p) => p.id === projectId)?.status ?? BoardProjectStatus.BACKLOG) : BoardProjectStatus.BACKLOG));
+  if (!name) return null;
+  return (
+    <span className="inline-flex h-5 min-w-0 max-w-[10rem] items-center gap-1 rounded-full border border-line px-1.5 text-micro text-muted" title={t('boards.f.project')} data-testid="card-project">
+      <ProjectIcon status={status} size={12} />
+      <span className="truncate">{name}</span>
+    </span>
+  );
+});
+
+/**
  * Statuses a task waiting for approval may not go to (ADR-0049; none when the board's gate is off,
  * ADR-0160), stable while its approval state, status and the board's statuses / gate stay (the
  * status menu memoizes on it).
@@ -296,19 +332,27 @@ function CardLabels({ task, boardId, canEdit, canCreate, req }: { task: Task; bo
 }
 
 /** Right click on a card / row: the actions of the hotkeys, with their keys. */
-export function TaskContextMenu({ task, canEdit, canArchive, manage, children }: { task: Task; canEdit: boolean; canArchive: boolean; manage: boolean; children: ReactNode }): ReactNode {
+export function TaskContextMenu({ task, canEdit, canArchive, manage, children, markReq }: { task: Task; canEdit: boolean; canArchive: boolean; manage: boolean; children: ReactNode; markReq?: { open: boolean; onOpenChange: (v: boolean) => void } | null }): ReactNode {
   const statuses = useBoards((s) => s.boards[task.boardId]?.statuses);
   const blocked = useBlockedStatuses(task, task.boardId);
   const priority = useFeatureOn(task.boardId, BoardFeature.PRIORITY);
+  const subtasksOn = useFeatureOn(task.boardId, BoardFeature.SUBTASKS);
+  const relationsOn = useFeatureOn(task.boardId, BoardFeature.RELATIONS);
   const scoped = useBoardScoped(task.boardId);
   // ADR-0108: MANAGE_BOARD picks a status the approval gate holds, after a confirmation.
   const perms = useTaskPerms(task);
   const override = !scoped && hasBit(perms, MANAGE_BOARD);
   const me = myUserId();
+  // «Отметить как…»: the kind chosen in this menu, or the hotkey's ⌘⇧P (a subtask of the picked task).
+  const [mark, setMark] = useState<MarkKind | null>(null);
   // Key hints are for a keyboard: not on a phone (the long-press menu there).
   const kbd = (id: BoardHotkeyId): ReactNode => <span className="ml-auto pl-4 text-caption text-muted group-data-[highlighted]:text-inherit mobile:hidden">{keyOf(id)}</span>;
   const item = cx(menuItem, 'group');
   const sub = cx(menuItem, 'group data-[state=open]:not-data-[highlighted]:bg-hover');
+  const canCreate = canEdit && !scoped && hasBit(perms, CREATE_TASKS);
+  // One level (ADR-0042, the server refuses the rest): a subtask takes no subtask of its own, a
+  // task with subtasks becomes no one's subtask, and a subtask takes no children at all.
+  const markKinds = MARK_KINDS.filter((m) => (m.kind === 'subOf' ? subtasksOn && !task.subtaskCount : m.kind === 'parentOf' ? subtasksOn && !task.parentId : relationsOn));
   return (
     <ContextMenu.Root modal={false}>
       <ContextMenu.Trigger asChild>{children}</ContextMenu.Trigger>
@@ -366,6 +410,67 @@ export function TaskContextMenu({ task, canEdit, canArchive, manage, children }:
                   <UserPlus className="size-4" aria-hidden /> {t('boards.assignMe')}
                 </ContextMenu.Item>
               ) : null}
+              {canCreate && (subtasksOn || relationsOn) ? (
+                <ContextMenu.Sub>
+                  <ContextMenu.SubTrigger className={sub}>
+                    <GitFork className="size-4" aria-hidden /> {t('boards.createRelated')}
+                    <ChevronRight className="ml-auto size-4 mobile:ml-auto" aria-hidden />
+                  </ContextMenu.SubTrigger>
+                  <ContextMenu.Portal>
+                    <ContextMenu.SubContent className={cx(menuBox, 'w-56')} sideOffset={4} collisionPadding={16}>
+                      {subtasksOn && !task.parentId ? (
+                        <ContextMenu.Item className={item} onSelect={() => useBoardsUi.getState().openCreate({ boardId: task.boardId, parentId: task.id })} data-testid="cr-subtask">
+                          {t('boards.cr.sub')}
+                          {kbd('newSubtask')}
+                        </ContextMenu.Item>
+                      ) : null}
+                      {subtasksOn && !task.subtaskCount ? (
+                        <ContextMenu.Item className={item} onSelect={() => useBoardsUi.getState().openCreate({ boardId: task.boardId, markParentOf: task.id })} data-testid="cr-parent">
+                          {t('boards.cr.parent')}
+                        </ContextMenu.Item>
+                      ) : null}
+                      {relationsOn ? (
+                        <ContextMenu.Item className={item} onSelect={() => useBoardsUi.getState().openCreate({ boardId: task.boardId, blockRelation: { otherId: task.id, direction: 'blocks' } })} data-testid="cr-blocking">
+                          {t('boards.cr.blocking')}
+                        </ContextMenu.Item>
+                      ) : null}
+                      {relationsOn ? (
+                        <ContextMenu.Item className={item} onSelect={() => useBoardsUi.getState().openCreate({ boardId: task.boardId, blockRelation: { otherId: task.id, direction: 'blocked' } })} data-testid="cr-blocked">
+                          {t('boards.cr.blocked')}
+                        </ContextMenu.Item>
+                      ) : null}
+                    </ContextMenu.SubContent>
+                  </ContextMenu.Portal>
+                </ContextMenu.Sub>
+              ) : null}
+              {markKinds.length ? (
+                <ContextMenu.Sub>
+                  <ContextMenu.SubTrigger className={sub}>
+                    <Link2 className="size-4" aria-hidden /> {t('boards.markAs')}
+                    <ChevronRight className="ml-auto size-4 mobile:ml-auto" aria-hidden />
+                  </ContextMenu.SubTrigger>
+                  <ContextMenu.Portal>
+                    <ContextMenu.SubContent className={cx(menuBox, 'w-56')} sideOffset={4} collisionPadding={16}>
+                      {markKinds.map((m) => (
+                        <ContextMenu.Item
+                          key={m.kind}
+                          className={item}
+                          onSelect={() => {
+                            if (m.kind === 'subOf') {
+                              // ⌘⇧P opens straight into this picker.
+                              useBoardsUi.getState().openMenu(task.id, 'markSub');
+                            } else window.setTimeout(() => setMark(m.kind), 0);
+                          }}
+                          data-testid={`ma-${m.kind}`}
+                        >
+                          {t(m.label)}
+                          {m.kind === 'subOf' ? kbd('markSub') : null}
+                        </ContextMenu.Item>
+                      ))}
+                    </ContextMenu.SubContent>
+                  </ContextMenu.Portal>
+                </ContextMenu.Sub>
+              ) : null}
             </>
           ) : null}
           <ContextMenu.Separator className={menuSeparator} />
@@ -393,6 +498,15 @@ export function TaskContextMenu({ task, canEdit, canArchive, manage, children }:
           ) : null}
         </ContextMenu.Content>
       </ContextMenu.Portal>
+      {/* «Отметить как…»: picked in the menu (any kind) or woken by the ⌘⇧P hotkey (subOf). */}
+      {mark !== null || markReq?.open ? (
+        <MarkAsPicker
+          task={task}
+          kind={mark ?? 'subOf'}
+          req={mark !== null ? { open: true, onOpenChange: () => setMark(null) } : { open: true, onOpenChange: () => markReq?.onOpenChange(false) }}
+          onDone={() => setMark(null)}
+        />
+      ) : null}
     </ContextMenu.Root>
   );
 }

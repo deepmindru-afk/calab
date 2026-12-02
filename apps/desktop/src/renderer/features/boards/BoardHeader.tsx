@@ -1,19 +1,21 @@
 import { BoardForms } from './BoardForms';
+import { ProjectsDialog } from './ProjectsDialog';
 import * as Dropdown from '../../components/radix/dropdown-menu';
 import * as Popover from '../../components/radix/popover';
-import { Archive, ArchiveRestore, ArrowDownUp, Check, ChevronDown, Columns3, Download, Ellipsis, FileText, GanttChart, Layers, Link2, List, Plus, Settings, Shield, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowDownUp, Check, ChevronDown, Columns3, Download, Ellipsis, FileText, FolderKanban, GanttChart, Layers, Link2, List, Plus, Settings, Shield, SlidersHorizontal, Trash2, UserRound } from 'lucide-react';
 import { BoardFeature } from '@calaba/protocol';
 import { useCallback, useState, type ReactNode } from 'react';
-import { COMPLETIONS, type Completion } from '../../lib/boards/completion';
+import { COMPLETION_CHOICES, completionLabel, type Completion } from '../../lib/boards/completion';
+import { PROP_FEATURE, PROP_LABEL, ROW_PROPS, rowPropOn, rowPropsMask, toggleRowProp } from '../../lib/boards/rowProps';
 import { CompletionSwitch } from './CompletionSwitch';
 import { confirmAction } from '../../components/Confirm';
 import { Button, Field, IconButton, Input, Modal, Switch, Tip, cx } from '../../components/ui';
 import { t } from '../../i18n';
-import { groupOn, sortOn } from '../../lib/boards/features';
+import { featureOn, groupOn, sortOn } from '../../lib/boards/features';
 import { filterKey, fromTaskFilter } from '../../lib/boards/filter';
 import { applyView, boardLink, copyText, deleteView, removeBoard, saveView } from '../../services/boards';
 import { useBoards } from '../../stores/boards';
-import { prefsOf, useBoardsUi, type BoardPrefs, type GroupBy, type SortBy, type ViewKind } from '../../stores/boardsUi';
+import { prefsOf, subtasksShown, useBoardsUi, type BoardPrefs, type GroupBy, type Nesting, type SortBy, type ViewKind } from '../../stores/boardsUi';
 import { myUserId } from '../../stores/session';
 import { menuBox, menuItem, menuLabel, menuSeparator } from '../shell/menu';
 import { FilterButton } from './FilterBar';
@@ -44,6 +46,7 @@ export function BoardHeader({ boardId, workspaceId }: { boardId: string; workspa
   const name = useBoards((s) => s.boards[boardId]?.name ?? '');
   const emoji = useBoards((s) => s.boards[boardId]?.emoji ?? '');
   const perms = useBoards((s) => s.boards[boardId]?.permissions);
+  const humansOnly = useBoards((s) => !!s.boards[boardId]?.humansOnly);
   const manage = hasBit(perms, MANAGE_BOARD);
   const mobile = useMobile();
   const searching = useTaskSearch((s) => !!s.boardText[boardId]?.trim());
@@ -63,6 +66,14 @@ export function BoardHeader({ boardId, workspaceId }: { boardId: string; workspa
           <h1 className="min-w-0 truncate text-headline font-semibold mobile:text-list mobile:leading-5" title={name}>
             {name}
           </h1>
+          {humansOnly ? (
+            <Tip label={t('boards.humans.tip')}>
+              <span className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[var(--radius-icon)] bg-fill px-1.5 text-caption text-muted" data-testid="board-humans-only">
+                <UserRound className="size-3.5" aria-hidden />
+                <span className="mobile:hidden">{t('boards.humans.badge')}</span>
+              </span>
+            </Tip>
+          ) : null}
         </span>
         {mobile ? null : <ViewsMenu boardId={boardId} />}
         {mobile ? null : <span className="flex-1" />}
@@ -269,15 +280,26 @@ function SaveViewDialog({ boardId, prefs, canShare, onClose }: { boardId: string
   );
 }
 
-const GROUPS: ReadonlyArray<{ v: GroupBy; label: 'boards.group.status' | 'boards.group.assignee' | 'boards.group.priority' | 'boards.group.label' | 'boards.group.milestone' | 'boards.group.release' | 'boards.group.none' }> = [
+const GROUPS: ReadonlyArray<{ v: GroupBy; label: 'boards.group.status' | 'boards.group.focus' | 'boards.group.assignee' | 'boards.group.priority' | 'boards.group.label' | 'boards.group.milestone' | 'boards.group.project' | 'boards.group.release' | 'boards.group.none' }> = [
   { v: 'status', label: 'boards.group.status' },
+  { v: 'focus', label: 'boards.group.focus' },
   { v: 'assignee', label: 'boards.group.assignee' },
   { v: 'priority', label: 'boards.group.priority' },
   { v: 'label', label: 'boards.group.label' },
   { v: 'milestone', label: 'boards.group.milestone' },
+  { v: 'project', label: 'boards.group.project' },
   { v: 'release', label: 'boards.group.release' },
   { v: 'none', label: 'boards.group.none' },
 ];
+const NESTINGS: ReadonlyArray<{ value: Nesting; label: 'boards.nesting.all' | 'boards.nesting.matching' | 'boards.nesting.flat' }> = [
+  { value: 'all', label: 'boards.nesting.all' },
+  { value: 'matching', label: 'boards.nesting.matching' },
+  { value: 'flat', label: 'boards.nesting.flat' },
+];
+
+/** The list grouped by «Фокус» has its own order: the sort pref is ignored there. */
+const focusOrder = (kind: ViewKind, groupBy: GroupBy, disabled: Parameters<typeof groupOn>[1]): boolean => kind === 'list' && groupBy === 'focus' && groupOn(groupBy, disabled);
+
 const SORTS: ReadonlyArray<{ v: SortBy; label: 'boards.sort.manual' | 'boards.sort.updated' | 'boards.sort.due' | 'boards.sort.priority' | 'boards.sort.key' }> = [
   { v: 'manual', label: 'boards.sort.manual' },
   { v: 'updated', label: 'boards.sort.updated' },
@@ -294,13 +316,15 @@ const SORTS: ReadonlyArray<{ v: SortBy; label: 'boards.sort.manual' | 'boards.so
 function SortMenu({ boardId }: { boardId: string }): ReactNode {
   const kind = useViewKind(boardId);
   const sort = useBoardsUi((s) => prefsOf(s, boardId).sort);
+  const groupBy = useBoardsUi((s) => prefsOf(s, boardId).groupBy);
   const disabled = useDisabledFeatures(boardId);
   if (kind === 'timeline') return null;
   const current = sortOn(sort, disabled) ? sort : 'manual';
+  const off = focusOrder(kind, groupBy, disabled);
   return (
     <Dropdown.Root modal={false}>
-      <Dropdown.Trigger asChild>
-        <IconButton bar label={t('boards.sortBy')} active={current !== 'manual'} className="data-[state=open]:bg-active" data-testid="sort-menu">
+      <Dropdown.Trigger asChild disabled={off}>
+        <IconButton bar label={off ? t('boards.sortFocusOff') : t('boards.sortBy')} active={!off && current !== 'manual'} className="data-[state=open]:bg-active disabled:opacity-40" data-testid="sort-menu">
           <ArrowDownUp className="size-[18px]" aria-hidden />
         </IconButton>
       </Dropdown.Trigger>
@@ -319,15 +343,16 @@ function SortMenu({ boardId }: { boardId: string }): ReactNode {
 }
 
 /** Whether the phone's «…» offers «Отображение» (the list's grouping / sort, hidden columns). */
-function useHasDisplay(boardId: string): boolean {
-  const hidden = useBoardsUi((s) => prefsOf(s, boardId).hidden.length);
-  return useViewKind(boardId) !== 'timeline' || hidden > 0;
+/** Whether the phone's «…» offers «Отображение»: always — «Показывать» and the sort are there. */
+function useHasDisplay(): boolean {
+  return true;
 }
 
 /**
- * «Отображение» (desktop: a 32 px header icon): «Показывать» (completion), the list's grouping and
- * sort, hidden columns. `open` / `onOpenChange` (phone): opened from the «…» menu, anchored under
- * the header instead of a trigger; there the completion lives in the filter row.
+ * «Отображение» (desktop: a 32 px header icon): «Показывать» (the completion, with the
+ * «Завершённые за день / неделю / месяц» values and «Завершённые по давности»), the list's grouping,
+ * «Подгруппировка» and «Свойства строки» (CBF-229), the sort, subtasks, hidden columns. `open` /
+ * `onOpenChange` (phone): opened from the «…» menu, anchored under the header instead of a trigger.
  */
 function DisplayMenu({ boardId, open, onOpenChange }: { boardId: string; open?: boolean; onOpenChange?: (o: boolean) => void }): ReactNode {
   const prefs = useBoardsUi((s) => prefsOf(s, boardId));
@@ -336,7 +361,11 @@ function DisplayMenu({ boardId, open, onOpenChange }: { boardId: string; open?: 
   const set = (p: Partial<BoardPrefs>): void => useBoardsUi.getState().setPrefs(boardId, p);
   const sel = 'h-7 rounded-[var(--radius-control)] border border-line bg-elev px-2 text-control text-fg';
   const phone = open !== undefined;
-  if (phone && kind !== 'list' && !prefs.hidden.length) return null;
+  const focusOff = focusOrder(kind, prefs.groupBy, disabled);
+  const subsOn = featureOn(disabled, BoardFeature.SUBTASKS);
+  const by = groupOn(prefs.groupBy, disabled) ? prefs.groupBy : 'status';
+  const sub = prefs.subGroup && groupOn(prefs.subGroup, disabled) ? prefs.subGroup : 'none';
+  const mask = rowPropsMask(prefs.props);
   return (
     <Popover.Root modal={false} open={open} onOpenChange={onOpenChange}>
       {phone ? (
@@ -349,26 +378,30 @@ function DisplayMenu({ boardId, open, onOpenChange }: { boardId: string; open?: 
         </Popover.Trigger>
       )}
       <Popover.Portal>
-        <Popover.Content align="end" sideOffset={4} collisionPadding={8} className="mat-popover anim-in z-[var(--z-popover)] flex w-[280px] flex-col gap-3 rounded-[var(--radius-card)] p-3 text-body" data-testid="display-popover">
-          {phone ? null : (
-            <div className="flex flex-col gap-1" role="radiogroup" aria-label={t('boards.completion.label')} data-testid="completion-switch" data-value={prefs.completion}>
-              <span className="text-caption text-muted">{t('boards.show')}</span>
-              {COMPLETIONS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  role="radio"
-                  aria-checked={prefs.completion === c}
-                  onClick={() => set({ completion: c })}
-                  className="flex h-8 items-center gap-2 rounded-[var(--radius-row)] px-2 text-left hover:bg-hover"
-                  data-testid={`completion-${c}`}
-                >
-                  <span className="flex-1">{t(`boards.completion.${c}` as 'boards.completion.open')}</span>
-                  {prefs.completion === c ? <Check className="size-4" aria-hidden /> : null}
-                </button>
-              ))}
+        <Popover.Content align="end" sideOffset={4} collisionPadding={8} className="mat-popover anim-in z-[var(--z-popover)] flex max-h-[min(80vh,36rem)] w-[280px] flex-col gap-3 overflow-y-auto rounded-[var(--radius-card)] p-3 text-body" data-testid="display-popover">
+          <div className="flex flex-col gap-1" role="radiogroup" aria-label={t('boards.completion.label')} data-testid="completion-switch" data-value={prefs.completion}>
+            <span className="text-caption text-muted">{t('boards.show')}</span>
+            {COMPLETION_CHOICES.map((c) => (
+              <button
+                key={c}
+                type="button"
+                role="radio"
+                aria-checked={prefs.completion === c}
+                onClick={() => set({ completion: c })}
+                className="flex h-8 items-center gap-2 rounded-[var(--radius-row)] px-2 text-left hover:bg-hover"
+                data-testid={`completion-${c}`}
+              >
+                <span className="flex-1">{t(completionLabel(c))}</span>
+                {prefs.completion === c ? <Check className="size-4" aria-hidden /> : null}
+              </button>
+            ))}
+          </div>
+          {/* «Завершённые по давности»: only matters while done tasks can be shown. */}
+          {prefs.completion !== 'open' ? (
+            <div data-testid="done-recent">
+              <Switch checked={prefs.doneRecent !== false} onChange={(v) => set({ doneRecent: v })} label={t('boards.doneRecent')} />
             </div>
-          )}
+          ) : null}
           {kind === 'list' ? (
             <label className="flex items-center justify-between gap-3">
               <span className="text-muted">{t('boards.groupBy')}</span>
@@ -381,17 +414,72 @@ function DisplayMenu({ boardId, open, onOpenChange }: { boardId: string; open?: 
               </select>
             </label>
           ) : null}
-          {kind !== 'timeline' ? (
+          {/* Sub-grouping needs a primary group; its own field, not the groupBy itself. */}
+          {kind === 'list' && by !== 'none' ? (
             <label className="flex items-center justify-between gap-3">
-              <span className="text-muted">{t('boards.sortBy')}</span>
-              <select className={sel} value={sortOn(prefs.sort, disabled) ? prefs.sort : 'manual'} onChange={(e) => set({ sort: e.target.value as SortBy })} data-testid="sort-by">
-                {SORTS.filter((g) => sortOn(g.v, disabled)).map((g) => (
+              <span className="text-muted">{t('boards.subGroup')}</span>
+              <select className={sel} value={sub} onChange={(e) => set({ subGroup: e.target.value as GroupBy })} data-testid="sub-group-by">
+                <option value="none">{t('boards.subGroup.none')}</option>
+                {GROUPS.filter((g) => g.v !== 'none' && g.v !== by && groupOn(g.v, disabled)).map((g) => (
                   <option key={g.v} value={g.v}>
                     {t(g.label)}
                   </option>
                 ))}
               </select>
             </label>
+          ) : null}
+          {kind === 'list' ? (
+            <div className="flex flex-col gap-1">
+              <span className="text-caption text-muted">{t('boards.props')}</span>
+              <div className="grid grid-cols-2 gap-x-3">
+                {ROW_PROPS.filter((pr) => !PROP_FEATURE[pr] || featureOn(disabled, PROP_FEATURE[pr])).map((pr) => (
+                  <button
+                    key={pr}
+                    type="button"
+                    role="menuitemcheckbox"
+                    aria-checked={rowPropOn(mask, pr)}
+                    onClick={() => set({ props: toggleRowProp(prefs.props, pr) })}
+                    className="flex h-7 items-center gap-1.5 rounded-[var(--radius-row)] px-1.5 text-left text-control hover:bg-hover"
+                    data-testid={`prop-${pr}`}
+                  >
+                    <Check className={cx('size-3.5 shrink-0', !rowPropOn(mask, pr) && 'opacity-0')} aria-hidden />
+                    <span className="truncate">{t(PROP_LABEL[pr])}</span>
+                  </button>
+                ))}
+              </div>
+            </div>
+          ) : null}
+          {kind !== 'timeline' ? (
+            <div className="flex flex-col gap-1">
+              <label className="flex items-center justify-between gap-3">
+                <span className="text-muted">{t('boards.sortBy')}</span>
+                <select className={cx(sel, 'disabled:opacity-50')} disabled={focusOff} value={sortOn(prefs.sort, disabled) ? prefs.sort : 'manual'} onChange={(e) => set({ sort: e.target.value as SortBy })} data-testid="sort-by">
+                  {SORTS.filter((g) => sortOn(g.v, disabled)).map((g) => (
+                    <option key={g.v} value={g.v}>
+                      {t(g.label)}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {focusOff ? <span className="text-caption text-faint" data-testid="sort-focus-off">{t('boards.sortFocusOff')}</span> : null}
+            </div>
+          ) : null}
+          {subsOn && kind !== 'timeline' ? (
+            <div className="flex flex-col gap-2 border-t border-line pt-2">
+              <Switch checked={subtasksShown(prefs)} onChange={(v) => set({ subtasks: v })} label={t('boards.showSubtasks')} />
+              {kind === 'list' && subtasksShown(prefs) ? (
+                <label className="flex items-center justify-between gap-3" data-testid="nesting">
+                  <span className="text-muted">{t('boards.nesting.label')}</span>
+                  <select className={sel} value={prefs.nesting ?? 'matching'} onChange={(e) => set({ nesting: e.target.value as Nesting })} data-testid="nesting-mode">
+                    {NESTINGS.map((n) => (
+                      <option key={n.value} value={n.value}>
+                        {t(n.label)}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              ) : null}
+            </div>
           ) : null}
           {prefs.hidden.length ? (
             <button type="button" className="self-start text-caption text-accent-text hover:underline" onClick={() => set({ hidden: [] })}>
@@ -409,11 +497,13 @@ function BoardMoreMenu({ boardId, workspaceId, manage, onDisplay }: { boardId: s
   // CBF-73: an editor (EDIT_TASKS) opens the settings on «Статусы»; «Доступ» stays the manager's.
   const entry = useBoards((s) => settingsEntryTab(s.boards[boardId]?.permissions));
   const timeline = useFeatureOn(boardId, BoardFeature.TIMELINE);
-  const hasDisplay = useHasDisplay(boardId);
+  const hasDisplay = useHasDisplay();
   const ctx = useMatchCtx(boardId);
   const mobile = useMobile();
   const [forms, setForms] = useState(false);
   const formsOn = useFeatureOn(boardId, BoardFeature.FORMS);
+  const [projects, setProjects] = useState(false);
+  const projectsOn = useFeatureOn(boardId, BoardFeature.PROJECTS);
   // A board seen only through cards has no archive view (the server lists none to it).
   const scoped = useBoardScoped(boardId);
   const archive = async (): Promise<void> => {
@@ -424,6 +514,7 @@ function BoardMoreMenu({ boardId, workspaceId, manage, onDisplay }: { boardId: s
   return (
     <>
       {forms ? <BoardForms boardId={boardId} workspaceId={workspaceId} onClose={() => setForms(false)} /> : null}
+      {projects ? <ProjectsDialog boardId={boardId} workspaceId={workspaceId} onClose={() => setProjects(false)} /> : null}
       <Dropdown.Root modal={false}>
         <Dropdown.Trigger asChild>
           <IconButton bar tip={false} label={t('boards.more')} className="data-[state=open]:bg-active" data-testid="board-more">
@@ -461,6 +552,15 @@ function BoardMoreMenu({ boardId, workspaceId, manage, onDisplay }: { boardId: s
                     <SlidersHorizontal className="size-4" aria-hidden /> {t('boards.display')}
                   </Dropdown.Item>
                 ) : null}
+                <Dropdown.Separator className={menuSeparator} />
+              </>
+            ) : null}
+            {/* ADR-0175: every viewer of the board sees its projects (a board seen only through cards has no list). */}
+            {projectsOn && !scoped ? (
+              <>
+                <Dropdown.Item className={menuItem} onSelect={() => setProjects(true)} data-testid="board-projects">
+                  <FolderKanban className="size-4" aria-hidden /> {t('projects.title')}
+                </Dropdown.Item>
                 <Dropdown.Separator className={menuSeparator} />
               </>
             ) : null}

@@ -141,6 +141,7 @@ var identityRoutes = map[string]identityScope{
 	"DELETE /api/boards/{id}":                                                           scopeBoard,
 	"DELETE /api/boards/{id}/labels/{sid}":                                              scopeBoard,
 	"DELETE /api/boards/{id}/milestones/{sid}":                                          scopeBoard,
+	"DELETE /api/boards/{id}/projects/{sid}":                                            scopeBoard,
 	"DELETE /api/boards/{id}/statuses/{sid}":                                            scopeBoard,
 	"DELETE /api/boards/{id}/views/{sid}":                                               scopeBoard,
 	"DELETE /api/bots/me/webhook":                                                       scopeMachine,
@@ -170,6 +171,7 @@ var identityRoutes = map[string]identityScope{
 	"DELETE /api/workspaces/{id}":                                                       scopeWorkspace,
 	"DELETE /api/workspaces/{id}/backgrounds/{bgId}":                                    scopeWorkspace,
 	"DELETE /api/workspaces/{id}/badges/{badgeId}":                                      scopeWorkspace,
+	"DELETE /api/workspaces/{id}/departments/{departmentId}":                            scopeWorkspace,
 	"DELETE /api/workspaces/{id}/bans/{userId}":                                         scopeWorkspace,
 	"PATCH /api/workspaces/{id}/bots/{botId}":                                           scopeWorkspace, // ADR-0106
 	"DELETE /api/workspaces/{id}/bots/{botId}":                                          scopeWorkspace,
@@ -209,6 +211,7 @@ var identityRoutes = map[string]identityScope{
 	"GET /api/boards/{id}/permissions":                                    scopeBoard,
 	"GET /api/boards/{id}/tasks":                                          scopeBoard,
 	"GET /api/boards/{id}/views":                                          scopeBoard,
+	"GET /api/boards/{id}/projects":                                       scopeBoard,
 	"GET /api/bots/me":                                                    scopeMachine,
 	"GET /api/bots/me/webhook":                                            scopeMachine,
 	"GET /api/bots/{ref}":                                                 scopeGlobal,
@@ -258,6 +261,7 @@ var identityRoutes = map[string]identityScope{
 	"GET /api/workspaces/{id}/apps":                                       scopeWorkspace,
 	"GET /api/workspaces/{id}/backgrounds":                                scopeWorkspace,
 	"GET /api/workspaces/{id}/badges":                                     scopeWorkspace,
+	"GET /api/workspaces/{id}/departments":                                scopeWorkspace,
 	"GET /api/workspaces/{id}/bans":                                       scopeWorkspace,
 	"GET /api/workspaces/{id}/birthdays":                                  scopeWorkspace,
 	"GET /api/workspaces/{id}/boards":                                     scopeWorkspace,
@@ -296,6 +300,7 @@ var identityRoutes = map[string]identityScope{
 	"PATCH /api/boards/{id}":                                              scopeBoard,
 	"PATCH /api/boards/{id}/labels/{sid}":                                 scopeBoard,
 	"PATCH /api/boards/{id}/milestones/{sid}":                             scopeBoard,
+	"PATCH /api/boards/{id}/projects/{sid}":                               scopeBoard,
 	"PATCH /api/boards/{id}/statuses/{sid}":                               scopeBoard,
 	"PATCH /api/boards/{id}/views/{sid}":                                  scopeBoard,
 	"PATCH /api/bots/me":                                                  scopeMachine,
@@ -324,6 +329,7 @@ var identityRoutes = map[string]identityScope{
 	"PATCH /api/workspaces/{id}":                                          scopeWorkspace,
 	"PATCH /api/workspaces/{id}/backgrounds/{bgId}":                       scopeWorkspace,
 	"PATCH /api/workspaces/{id}/badges/{badgeId}":                         scopeWorkspace,
+	"PATCH /api/workspaces/{id}/departments/{departmentId}":               scopeWorkspace,
 	"PATCH /api/workspaces/{id}/members/{userId}":                         scopeWorkspace,
 	"PATCH /api/workspaces/{id}/members/{userId}/birthday":                scopeWorkspace,
 	"PATCH /api/workspaces/{id}/roles/{roleId}":                           scopeWorkspace,
@@ -339,6 +345,7 @@ var identityRoutes = map[string]identityScope{
 	"POST /api/boards/{id}/files":                                         scopeBoard,
 	"POST /api/boards/{id}/labels":                                        scopeBoard,
 	"POST /api/boards/{id}/milestones":                                    scopeBoard,
+	"POST /api/boards/{id}/projects":                                      scopeBoard,
 	"POST /api/boards/{id}/restore":                                       scopeBoard,
 	"POST /api/boards/{id}/statuses":                                      scopeBoard,
 	"POST /api/boards/{id}/tasks":                                         scopeBoard,
@@ -399,10 +406,12 @@ var identityRoutes = map[string]identityScope{
 	"POST /api/tasks/{id}/approval":                                       scopeTask,
 	"POST /api/tasks/{id}/archive":                                        scopeTask,
 	"POST /api/tasks/{id}/restore":                                        scopeTask,
+	"POST /api/tasks/{id}/convert-to-project":                             scopeTask,
 	"POST /api/workspaces":                                                scopeGlobal,
 	"POST /api/workspaces/{id}/apps":                                      scopeWorkspace,
 	"POST /api/workspaces/{id}/backgrounds":                               scopeWorkspace,
 	"POST /api/workspaces/{id}/badges":                                    scopeWorkspace,
+	"POST /api/workspaces/{id}/departments":                               scopeWorkspace,
 	"POST /api/workspaces/{id}/bans":                                      scopeWorkspace,
 	"POST /api/workspaces/{id}/boards":                                    scopeWorkspace,
 	"POST /api/workspaces/{id}/bots":                                      scopeWorkspace,
@@ -467,6 +476,7 @@ var identityRoutes = map[string]identityScope{
 	"PUT /api/users/{id}/note":                                            scopeGlobal,
 	"PUT /api/workspace-apps/{appId}/position":                            scopeApp,
 	"PUT /api/workspaces/{id}/members/{userId}/badge":                     scopeWorkspace,
+	"PUT /api/workspaces/{id}/members/{userId}/department":                scopeWorkspace,
 	"PUT /api/workspaces/{id}/members/{userId}/roles":                     scopeWorkspace,
 	"PUT /api/workspaces/{id}/notifications":                              scopeWorkspace,
 	"PUT /api/workspaces/{id}/roles/order":                                scopeWorkspace,
@@ -576,6 +586,7 @@ var identityRoutes = map[string]identityScope{
 	"GET /api/office/capabilities":             scopeAggregate,
 	"GET /api/office/config":                   scopeOffice,
 	"POST /api/disk/items/{id}/office/convert": scopeDiskItem,
+	"POST /api/disk/items/{id}/office/upgrade": scopeDiskItem,
 	"POST /api/workspaces/{id}/office/convert": scopeWorkspace,
 	"POST /api/workspaces/{id}/office/create":  scopeWorkspace,
 	"GET /api/office/file/{token}":             scopePublic,
@@ -594,6 +605,7 @@ var identityRoutes = map[string]identityScope{
 	"DELETE /api/wiki/pages/{id}":                scopeWikiPage,
 	"POST /api/wiki/pages/{id}/trash":            scopeWikiPage,
 	"POST /api/wiki/pages/{id}/restore":          scopeWikiPage,
+	"GET /api/wiki/pages/{id}/content":           scopeWikiPage,
 	"GET /api/wiki/pages/{id}/path":              scopeWikiPage,
 	"GET /api/wiki/pages/{id}/activity":          scopeWikiPage,
 	"GET /api/wiki/pages/{id}/permissions":       scopeWikiPage,
@@ -742,6 +754,19 @@ var identityRoutes = map[string]identityScope{
 	// The inbox ✕ (CBF-155, ADR-0163): writes only the caller's own dismissal rows and reads
 	// nothing back, so no workspace is opened by it.
 	"POST /api/me/inbox/dismiss": scopeGlobal,
+	// «Прочитать всё» of the task inbox (ADR-0176): only the caller's own subscription rows.
+	"POST /api/me/inbox/read": scopeGlobal,
+	// Two-factor authentication (ADR-0178): the second sign-in step is public (the challenge
+	// authenticates it); the factor is the account's, outside workspaces (open to a member a
+	// workspace locked out); the operator reset is product administration.
+	"POST /api/auth/login/two-factor":             scopePublic,
+	"GET /api/me/two-factor":                      scopeGlobal,
+	"POST /api/me/two-factor/setup":               scopeGlobal,
+	"POST /api/me/two-factor/confirm":             scopeGlobal,
+	"POST /api/me/two-factor/recovery-codes":      scopeGlobal,
+	"POST /api/me/two-factor/disable":             scopeGlobal,
+	"DELETE /api/admin/users/{id}/two-factor":     scopeAdmin,
+	"GET /api/workspaces/{id}/two-factor/summary": scopeWorkspace,
 }
 
 // identityGate classifies and checks every private route. planActive refuses the routes of

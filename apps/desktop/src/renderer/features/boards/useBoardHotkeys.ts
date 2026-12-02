@@ -31,7 +31,15 @@ function layerOpen(): boolean {
 function layout(): string[][] {
   const cols = [...document.querySelectorAll<HTMLElement>('[data-testid=kanban] [data-column]')];
   if (cols.length) return cols.map((c) => [...c.querySelectorAll<HTMLElement>('[data-card]')].map((n) => n.dataset.card ?? ''));
-  const rows = [...document.querySelectorAll<HTMLElement>('[data-testid=list-view] [data-task], [data-testid=my-tasks-view] [data-task]')].map((n) => n.dataset.task ?? '');
+  const nodes = [...document.querySelectorAll<HTMLElement>('[data-testid=list-view] [data-task], [data-testid=my-tasks-view] [data-task]')];
+  // A list context parent (CBF-228) is a stop only where its task has no real row, once (ListView navIds).
+  const real = new Set(nodes.filter((n) => n.dataset.context === undefined).map((n) => n.dataset.task ?? ''));
+  const seen = new Set<string>();
+  for (const n of nodes) {
+    const id = n.dataset.task ?? '';
+    if (n.dataset.context === undefined || !real.has(id)) seen.add(id);
+  }
+  const rows = [...seen];
   return rows.length ? [rows] : [];
 }
 
@@ -45,7 +53,7 @@ function position(grid: string[][], id: string | null): [number, number] | null 
 }
 
 function reveal(id: string): void {
-  document.querySelector(`[data-card="${id}"], [data-task="${id}"]`)?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+  (document.querySelector(`[data-card="${id}"], [data-task="${id}"]:not([data-context])`) ?? document.querySelector(`[data-task="${id}"]`))?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
 const VIEWS: ViewKind[] = ['kanban', 'list', 'timeline'];
@@ -178,6 +186,21 @@ export function useBoardHotkeys(workspaceId: string, boardId: string): void {
             if (!task) return false;
             ui.openTask(task.id);
             window.setTimeout(() => document.querySelector<HTMLTextAreaElement>('[data-testid=task-title]')?.focus(), 50);
+            return true;
+          case 'newSubtask':
+            // ⌘⇧O: «Создать связанную → Подзадачу» on the focused task.
+            if (!task || !mayEditTask(task, perms, me) || !hasBit(perms, CREATE_TASKS)) return false;
+            if (!featureOn(useBoards.getState().boards[task.boardId]?.disabledFeatures, BoardFeature.SUBTASKS)) return false;
+            if (scoped || task.parentId) return false; // one subtask level (ADR-0042)
+            ui.openCreate({ boardId: task.boardId, parentId: task.id });
+            return true;
+          case 'markSub':
+            // ⌘⇧P: «Отметить как → Подзадача от…» — the picker on the card, or in the open task.
+            if (!task || !mayEditTask(task, perms, me)) return false;
+            if (!featureOn(useBoards.getState().boards[task.boardId]?.disabledFeatures, BoardFeature.SUBTASKS)) return false;
+            if (task.subtaskCount) return false; // a task with subtasks becomes no one's subtask
+            ui.openMenu(task.id, 'markSub');
+            reveal(task.id);
             return true;
           case 'status':
           case 'assignee':

@@ -14,6 +14,7 @@ import { ruAnnot } from './annot';
 import { ruPeople } from './people';
 import { ruFormer } from './former';
 import { ruAccount } from './account';
+import { ruTwoFactor } from './twoFactor';
 import { ruPrivacy } from './privacy';
 import { ruModeration } from './moderation';
 import { ruReport } from './report';
@@ -32,6 +33,7 @@ import { ruBoards } from './boards';
 import { ruBoards2 } from './boards2';
 import { ruHistory } from './history';
 import { ruMilestones } from './milestones';
+import { ruProjects } from './projects';
 import { ruTaskNotify } from './taskNotify';
 import { ruAutomations } from './automations';
 import { ruPlan } from './plan';
@@ -94,6 +96,7 @@ export const ru = {
   ...ruCustomPlan,
   ...ruFormer,
   ...ruAccount,
+  ...ruTwoFactor,
   ...ruPrivacy,
   ...ruModeration,
   ...ruReport,
@@ -115,6 +118,7 @@ export const ru = {
   ...ruBoards2,
   ...ruHistory,
   ...ruMilestones,
+  ...ruProjects,
   ...ruTaskNotify,
   ...ruAutomations,
   // common
@@ -610,6 +614,9 @@ export const ru = {
   'voice.panel': 'Голосовое подключение',
   'voice.level': 'Уровень микрофона',
   'voice.devices': 'Устройства',
+  'voice.quitCard': 'Выход из Calab',
+  'voice.quitConfirm': 'Спрашивать перед выходом во время звонка',
+  'voice.quitConfirmHint': 'Если выключить, Calab выйдет из комнаты и закроется без вопроса',
   'voice.processing': 'Обработка звука',
   'voice.thresholdLabel': 'Порог активации',
   'perm.title': 'Разрешения',
@@ -767,6 +774,7 @@ export const ru = {
   'main.quitInCallDetail': 'Звонок прервётся.',
   'main.quitConfirm': 'Выйти',
   'main.quitCancel': 'Отмена',
+  'main.quitDontAsk': 'Больше не спрашивать',
   'main.trayHintTitle': 'Calab продолжает работать в трее',
   'main.trayHintBody': 'Звонок не прерывается. Выйти — через меню значка в трее.',
   'main.menuAbout': 'О программе Calab',

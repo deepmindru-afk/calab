@@ -304,6 +304,9 @@ func requireEdit(ctx context.Context, q *sqlc.Queries, acc perm.BoardAccess, t t
 	if err := writable(acc); err != nil {
 		return err
 	}
+	if err := humansOnly(ctx, acc.HumansOnly, t.ParentID); err != nil { // ADR-0171
+		return err
+	}
 	ok, err := canEdit(ctx, q, acc, t, me)
 	if err != nil {
 		return err
@@ -360,10 +363,11 @@ type boardItems struct {
 	def        *sqlc.BoardStatus
 	labels     map[uuid.UUID]sqlc.BoardLabel
 	milestones map[uuid.UUID]bool
+	projects   map[uuid.UUID]bool
 }
 
 func items(ctx context.Context, q *sqlc.Queries, boardID uuid.UUID) (boardItems, error) {
-	it := boardItems{statuses: map[uuid.UUID]sqlc.BoardStatus{}, labels: map[uuid.UUID]sqlc.BoardLabel{}, milestones: map[uuid.UUID]bool{}}
+	it := boardItems{statuses: map[uuid.UUID]sqlc.BoardStatus{}, labels: map[uuid.UUID]sqlc.BoardLabel{}, milestones: map[uuid.UUID]bool{}, projects: map[uuid.UUID]bool{}}
 	ss, err := q.ListBoardStatuses(ctx, []uuid.UUID{boardID})
 	if err != nil {
 		return it, err
@@ -391,6 +395,13 @@ func items(ctx context.Context, q *sqlc.Queries, boardID uuid.UUID) (boardItems,
 	}
 	for _, m := range ms {
 		it.milestones[m.ID] = true
+	}
+	ps, err := q.ListBoardProjects(ctx, []uuid.UUID{boardID})
+	if err != nil {
+		return it, err
+	}
+	for _, p := range ps {
+		it.projects[p.ID] = true
 	}
 	return it, nil
 }
@@ -582,7 +593,7 @@ func updateRow(ctx context.Context, q *sqlc.Queries, t taskRow) error {
 	return q.UpdateTaskFields(ctx, sqlc.UpdateTaskFieldsParams{
 		ID: t.ID, Title: t.Title, Description: t.Description, StatusID: t.StatusID, Priority: t.Priority,
 		Estimate: t.Estimate, StartOn: t.StartOn, DueOn: t.DueOn, ParentID: t.ParentID, MilestoneID: t.MilestoneID,
-		TaskMilestoneID: t.TaskMilestoneID, Position: t.Position, StartedAt: t.StartedAt, CompletedAt: t.CompletedAt, CompletedBy: t.CompletedBy,
+		TaskMilestoneID: t.TaskMilestoneID, ProjectID: t.ProjectID, Position: t.Position, StartedAt: t.StartedAt, CompletedAt: t.CompletedAt, CompletedBy: t.CompletedBy,
 	})
 }
 
@@ -874,6 +885,10 @@ func (s *Service) insertTask(r *http.Request, boardID uuid.UUID, acc perm.BoardA
 	if err != nil {
 		return err
 	}
+	project, err := parseOptID("projectId", req.GetProjectId())
+	if err != nil {
+		return err
+	}
 	after, err := parseOptID("afterTaskId", req.GetAfterTaskId())
 	if err != nil {
 		return err
@@ -896,6 +911,9 @@ func (s *Service) insertTask(r *http.Request, boardID uuid.UUID, acc perm.BoardA
 		}
 		if n >= MaxTasks {
 			return httpx.Conflict("at most 5000 live tasks per board; archive finished ones").WithDetails(ReasonBoardTaskLimit, uint64(max(n, 0)), MaxTasks)
+		}
+		if err := humansOnly(r.Context(), b.HumansOnly, parent); err != nil { // ADR-0171
+			return err
 		}
 		if err := createFeatures(b, req, est); err != nil {
 			return err
@@ -926,6 +944,9 @@ func (s *Service) insertTask(r *http.Request, boardID uuid.UUID, acc perm.BoardA
 		if ms != nil && !it.milestones[*ms] {
 			return httpx.Validation("milestoneId", "a milestone of this board is required")
 		}
+		if project != nil && !it.projects[*project] {
+			return httpx.Validation("projectId", "a project of this board is required")
+		}
 		if acc.TaskScoped { // create-only (ADR-0115): a parent or a neighbour only among the tasks they see
 			for _, ref := range []struct {
 				id    *uuid.UUID
@@ -950,6 +971,14 @@ func (s *Service) insertTask(r *http.Request, boardID uuid.UUID, acc perm.BoardA
 			if err := checkParent(r.Context(), q, tx, boardID, *parent, uuid.Nil); err != nil {
 				return err
 			}
+			// ADR-0175 §6: a subtask created without a project goes into its parent's.
+			if project == nil && !Disabled(b.DisabledFeatures, v1.BoardFeature_BOARD_FEATURE_PROJECTS) {
+				if p, ok, err := taskByID(r.Context(), tx, *parent, false); err != nil {
+					return err
+				} else if ok {
+					project = p.ProjectID
+				}
+			}
 		}
 		assignees, err := assigneesIn(r.Context(), q, boardID, req.GetAssignees())
 		if err != nil {
@@ -960,6 +989,9 @@ func (s *Service) insertTask(r *http.Request, boardID uuid.UUID, acc perm.BoardA
 			return err
 		}
 		if err := checkCreateGate(len(approvers), required, *st, b.ApprovalGateOff); err != nil {
+			return err
+		}
+		if err := boardPlan(b, parent, st.Type, est, due.Valid); err != nil { // ADR-0171
 			return err
 		}
 		number, err := q.NextTaskNumber(r.Context(), boardID)
@@ -976,13 +1008,14 @@ func (s *Service) insertTask(r *http.Request, boardID uuid.UUID, acc perm.BoardA
 		}
 		t := taskRow{BoardID: boardID, Number: number, Title: title, Description: desc, StatusID: st.ID, Priority: prio,
 			CreatedBy: &me, Estimate: est, StartOn: start, DueOn: due, ParentID: parent, MilestoneID: ms, Position: pos,
-			RoomID: roomID, BoardKey: b.Key, WorkspaceID: b.WorkspaceID, ApprovalRequired: required}
+			RoomID: roomID, BoardKey: b.Key, WorkspaceID: b.WorkspaceID, ApprovalRequired: required, ProjectID: project}
 		finishFields(&t, st.Type, me, now)
 		if taskID, err = q.InsertTask(r.Context(), sqlc.InsertTaskParams{
 			BoardID: t.BoardID, Number: t.Number, Title: t.Title, Description: t.Description, StatusID: t.StatusID,
 			Priority: t.Priority, CreatedBy: t.CreatedBy, Estimate: t.Estimate, StartOn: t.StartOn, DueOn: t.DueOn,
 			ParentID: t.ParentID, MilestoneID: t.MilestoneID, Position: t.Position, RoomID: t.RoomID,
 			StartedAt: t.StartedAt, CompletedAt: t.CompletedAt, CompletedBy: t.CompletedBy, ApprovalRequired: required,
+			ProjectID: t.ProjectID,
 		}); err != nil {
 			return err
 		}
@@ -1015,6 +1048,9 @@ func (s *Service) insertTask(r *http.Request, boardID uuid.UUID, acc perm.BoardA
 		if parent != nil {
 			after["parent_id"] = parent.String()
 			c.tasks = append(c.tasks, *parent)
+		}
+		if project != nil {
+			after["project_id"] = project.String()
 		}
 		if err := c.record(r.Context(), q, t, me, "created", nil, after); err != nil {
 			return err
@@ -1058,6 +1094,7 @@ func createFeatures(b sqlc.Board, req *v1.CreateTaskRequest, est *int16) error {
 		{v1.BoardFeature_BOARD_FEATURE_PRIORITY, "priority", req.GetPriority() != v1.TaskPriority_TASK_PRIORITY_NONE},
 		{v1.BoardFeature_BOARD_FEATURE_LABELS, "labelIds", len(req.GetLabelIds()) > 0},
 		{v1.BoardFeature_BOARD_FEATURE_MILESTONES, "milestoneId", req.GetMilestoneId() != ""},
+		{v1.BoardFeature_BOARD_FEATURE_PROJECTS, "projectId", req.GetProjectId() != ""},
 		{v1.BoardFeature_BOARD_FEATURE_SUBTASKS, "parentId", req.GetParentId() != ""},
 		{v1.BoardFeature_BOARD_FEATURE_ATTACHMENTS, "attachmentIds", len(req.GetAttachmentIds()) > 0},
 		{v1.BoardFeature_BOARD_FEATURE_APPROVALS, "approverIds", len(req.GetApproverIds()) > 0},
@@ -1099,6 +1136,7 @@ func updateFeatures(ctx context.Context, q *sqlc.Queries, acc perm.BoardAccess, 
 		{v1.BoardFeature_BOARD_FEATURE_DUE_DATE, "dueOn", t.DueOn.Valid && dateAny(old.DueOn) != dateAny(t.DueOn)},
 		{v1.BoardFeature_BOARD_FEATURE_PRIORITY, "priority", t.Priority != 0 && t.Priority != old.Priority},
 		{v1.BoardFeature_BOARD_FEATURE_MILESTONES, "milestoneId", t.MilestoneID != nil && !eqID(old.MilestoneID, t.MilestoneID)},
+		{v1.BoardFeature_BOARD_FEATURE_PROJECTS, "projectId", t.ProjectID != nil && !eqID(old.ProjectID, t.ProjectID)},
 		{v1.BoardFeature_BOARD_FEATURE_SUBTASKS, "parentId", t.ParentID != nil && !eqID(old.ParentID, t.ParentID)},
 		{v1.BoardFeature_BOARD_FEATURE_MILESTONES, "taskMilestoneId", t.TaskMilestoneID != nil && !eqID(old.TaskMilestoneID, t.TaskMilestoneID)},
 	} {
@@ -1441,6 +1479,14 @@ func (s *Service) updateTask(w http.ResponseWriter, r *http.Request) error {
 				return httpx.Validation("milestoneId", "a milestone of this board is required")
 			}
 		}
+		if req.ProjectId != nil { // ADR-0175
+			if t.ProjectID, err = parseOptID("projectId", req.GetProjectId()); err != nil {
+				return err
+			}
+			if t.ProjectID != nil && !it.projects[*t.ProjectID] {
+				return httpx.Validation("projectId", "a project of this board is required")
+			}
+		}
 		if req.ParentId != nil {
 			if t.ParentID, err = parseOptID("parentId", req.GetParentId()); err != nil {
 				return err
@@ -1461,6 +1507,10 @@ func (s *Service) updateTask(w http.ResponseWriter, r *http.Request) error {
 					return err
 				}
 			}
+		}
+		// ADR-0171: an agent does not turn a subtask into a top-level task of a board of people.
+		if err := humansOnly(r.Context(), acc.HumansOnly, t.ParentID); err != nil {
+			return err
 		}
 		// A subtask's milestone (ADR-0063): one of its parent's; reset when the parent changes.
 		if req.TaskMilestoneId != nil {
@@ -1507,6 +1557,11 @@ func (s *Service) updateTask(w http.ResponseWriter, r *http.Request) error {
 				return httpx.Validation("statusId", "a status of this board is required")
 			}
 			to, t.StatusID = x, sid
+		}
+		if t.StatusID != old.StatusID {
+			if err := planGate(acc.PlanRequired, t.ParentID, from.Type, to.Type, t.Estimate, t.DueOn.Valid); err != nil { // ADR-0171
+				return err
+			}
 		}
 		// APPROVALS off (ADR-0058 §3) or the board's gate off (ADR-0160): the gate does not apply. A status
 		// change never touches the votes.
@@ -1776,6 +1831,14 @@ func (s *Service) recordFields(ctx context.Context, q *sqlc.Queries, old, t task
 		withMilestone(msBefore, names, old.MilestoneID)
 		withMilestone(msAfter, names, t.MilestoneID)
 	}
+	prBefore, prAfter := map[string]any{"project_id": idAny(old.ProjectID)}, map[string]any{"project_id": idAny(t.ProjectID)}
+	if !eqID(old.ProjectID, t.ProjectID) { // ADR-0175: the name snapshot
+		names, err := projectNames(ctx, q, t.BoardID)
+		if err != nil {
+			return err
+		}
+		prBefore, prAfter = projectEntry(old.ProjectID, names), projectEntry(t.ProjectID, names)
+	}
 	entries := []entry{
 		{"title", map[string]any{"title": old.Title}, map[string]any{"title": t.Title}, old.Title != t.Title},
 		// The text itself too (ADR-0091 §3): the history shows what changed.
@@ -1787,6 +1850,7 @@ func (s *Service) recordFields(ctx context.Context, q *sqlc.Queries, old, t task
 			dateAny(old.StartOn) != dateAny(t.StartOn) || dateAny(old.DueOn) != dateAny(t.DueOn)},
 		{"parent", parentBefore, parentAfter, !eqID(old.ParentID, t.ParentID)},
 		{"milestone", msBefore, msAfter, !eqID(old.MilestoneID, t.MilestoneID)},
+		{kindProject, prBefore, prAfter, !eqID(old.ProjectID, t.ProjectID)},
 		{"status", map[string]any{"status_id": old.StatusID.String(), "status_type": from.Type, "position": old.Position},
 			map[string]any{"status_id": t.StatusID.String(), "status_type": to.Type, "position": t.Position}, old.StatusID != t.StatusID},
 	}
@@ -1826,6 +1890,9 @@ func (s *Service) moveBoard(r *http.Request, q *sqlc.Queries, tx pgx.Tx, t *task
 	}
 	if dst.WorkspaceID != src.WorkspaceID {
 		return httpx.Validation("boardId", "a board of the same workspace is required")
+	}
+	if err := humansOnly(r.Context(), dst.HumansOnly, nil); err != nil { // ADR-0171: lands top-level
+		return err
 	}
 	b, err := q.GetBoardForUpdate(r.Context(), dstID)
 	if err != nil {
@@ -1958,6 +2025,9 @@ func (s *Service) setArchived(w http.ResponseWriter, r *http.Request, archived b
 			return err
 		}
 		if err := writable(acc); err != nil {
+			return err
+		}
+		if err := humansOnly(r.Context(), acc.HumansOnly, t.ParentID); err != nil { // ADR-0171
 			return err
 		}
 		own := t.authoredBy(me) && acc.Bits.Has(perm.CreateTasks)

@@ -18,7 +18,7 @@ WITH back AS (
 INSERT INTO workspace_members (workspace_id, user_id, role)
 VALUES ($1, $2, $3)
 ON CONFLICT (workspace_id, user_id) DO NOTHING
-RETURNING workspace_id, user_id, role, nickname, joined_at, badge_id, achievement_count, last_active_at, sip_extension, sip_seen_at
+RETURNING workspace_id, user_id, role, nickname, joined_at, badge_id, achievement_count, last_active_at, sip_extension, sip_seen_at, department_id
 `
 
 type AddMemberParams struct {
@@ -42,6 +42,7 @@ func (q *Queries) AddMember(ctx context.Context, arg AddMemberParams) (Workspace
 		&i.LastActiveAt,
 		&i.SipExtension,
 		&i.SipSeenAt,
+		&i.DepartmentID,
 	)
 	return i, err
 }
@@ -60,7 +61,7 @@ func (q *Queries) CountOwnedWorkspaces(ctx context.Context, ownerID uuid.UUID) (
 const createWorkspace = `-- name: CreateWorkspace :one
 INSERT INTO workspaces (slug, name, visibility, owner_id, storage_quota_bytes)
 VALUES ($1, $2, $3, $4, $5)
-RETURNING id, slug, name, icon_file_id, visibility, owner_id, created_at, default_audio_bitrate_kbps, default_max_stream_preset, default_max_streams, storage_quota_bytes, storage_used_bytes, allow_self_nickname, default_camera_limit, suspended_at, suspended_reason, suspended_by, time_format, sip_enabled, disk_trash_days, wiki_trash_days, temp_archive_days, owner_sees_private, canvas_trash_days, default_join_leave_sound_max, upload_burst, upload_per_hour, max_file_mb
+RETURNING id, slug, name, icon_file_id, visibility, owner_id, created_at, default_audio_bitrate_kbps, default_max_stream_preset, default_max_streams, storage_quota_bytes, storage_used_bytes, allow_self_nickname, default_camera_limit, suspended_at, suspended_reason, suspended_by, time_format, sip_enabled, disk_trash_days, wiki_trash_days, temp_archive_days, owner_sees_private, canvas_trash_days, default_join_leave_sound_max, upload_burst, upload_per_hour, max_file_mb, require_two_factor
 `
 
 type CreateWorkspaceParams struct {
@@ -109,6 +110,7 @@ func (q *Queries) CreateWorkspace(ctx context.Context, arg CreateWorkspaceParams
 		&i.UploadBurst,
 		&i.UploadPerHour,
 		&i.MaxFileMb,
+		&i.RequireTwoFactor,
 	)
 	return i, err
 }
@@ -162,7 +164,7 @@ func (q *Queries) DeleteWorkspace(ctx context.Context, id uuid.UUID) (int64, err
 }
 
 const getMember = `-- name: GetMember :one
-SELECT workspace_id, user_id, role, nickname, joined_at, badge_id, achievement_count, last_active_at, sip_extension, sip_seen_at FROM workspace_members WHERE workspace_id = $1 AND user_id = $2
+SELECT workspace_id, user_id, role, nickname, joined_at, badge_id, achievement_count, last_active_at, sip_extension, sip_seen_at, department_id FROM workspace_members WHERE workspace_id = $1 AND user_id = $2
 `
 
 type GetMemberParams struct {
@@ -184,12 +186,13 @@ func (q *Queries) GetMember(ctx context.Context, arg GetMemberParams) (Workspace
 		&i.LastActiveAt,
 		&i.SipExtension,
 		&i.SipSeenAt,
+		&i.DepartmentID,
 	)
 	return i, err
 }
 
 const getMemberWithUser = `-- name: GetMemberWithUser :one
-SELECT m.workspace_id, m.user_id, m.role, m.nickname, m.joined_at, m.badge_id, m.achievement_count, m.last_active_at, m.sip_extension, m.sip_seen_at, u.id, u.email, u.password_hash, u.display_name, u.avatar_file_id, u.status_text, u.settings, u.created_at, u.disabled_at, u.status_emoji, u.status_expires_at, u.is_guest, u.guest_expires_at, u.timezone, u.email_verified_at, u.pending_email, u.locale, u.presence_status, u.presence_until, u.is_bot, u.birthday_day, u.birthday_month, u.birthday_year, u.birthday_hidden, u.event_reminders, u.event_reminders_dnd, u.storage_quota_bytes, u.work_start_min, u.work_end_min, u.work_days, u.hide_message_text_in_notifications, u.username, u.phone, u.task_notify_off, u.task_notify_bots, u.calendar_zones, u.deleted_at, u.voice_muted, u.voice_deafened, u.voice_mute_at,
+SELECT m.workspace_id, m.user_id, m.role, m.nickname, m.joined_at, m.badge_id, m.achievement_count, m.last_active_at, m.sip_extension, m.sip_seen_at, m.department_id, u.id, u.email, u.password_hash, u.display_name, u.avatar_file_id, u.status_text, u.settings, u.created_at, u.disabled_at, u.status_emoji, u.status_expires_at, u.is_guest, u.guest_expires_at, u.timezone, u.email_verified_at, u.pending_email, u.locale, u.presence_status, u.presence_until, u.is_bot, u.birthday_day, u.birthday_month, u.birthday_year, u.birthday_hidden, u.event_reminders, u.event_reminders_dnd, u.storage_quota_bytes, u.work_start_min, u.work_end_min, u.work_days, u.hide_message_text_in_notifications, u.username, u.phone, u.task_notify_off, u.task_notify_bots, u.calendar_zones, u.deleted_at, u.voice_muted, u.voice_deafened, u.voice_mute_at,
        coalesce((SELECT array_agg(mr.role_id ORDER BY wr.position DESC)
                  FROM member_roles mr JOIN workspace_roles wr ON wr.id = mr.role_id
                  WHERE mr.workspace_id = m.workspace_id AND mr.user_id = m.user_id), '{}')::uuid[] AS role_ids
@@ -222,6 +225,7 @@ func (q *Queries) GetMemberWithUser(ctx context.Context, arg GetMemberWithUserPa
 		&i.WorkspaceMember.LastActiveAt,
 		&i.WorkspaceMember.SipExtension,
 		&i.WorkspaceMember.SipSeenAt,
+		&i.WorkspaceMember.DepartmentID,
 		&i.User.ID,
 		&i.User.Email,
 		&i.User.PasswordHash,
@@ -268,7 +272,7 @@ func (q *Queries) GetMemberWithUser(ctx context.Context, arg GetMemberWithUserPa
 }
 
 const getWorkspace = `-- name: GetWorkspace :one
-SELECT id, slug, name, icon_file_id, visibility, owner_id, created_at, default_audio_bitrate_kbps, default_max_stream_preset, default_max_streams, storage_quota_bytes, storage_used_bytes, allow_self_nickname, default_camera_limit, suspended_at, suspended_reason, suspended_by, time_format, sip_enabled, disk_trash_days, wiki_trash_days, temp_archive_days, owner_sees_private, canvas_trash_days, default_join_leave_sound_max, upload_burst, upload_per_hour, max_file_mb FROM workspaces WHERE id = $1
+SELECT id, slug, name, icon_file_id, visibility, owner_id, created_at, default_audio_bitrate_kbps, default_max_stream_preset, default_max_streams, storage_quota_bytes, storage_used_bytes, allow_self_nickname, default_camera_limit, suspended_at, suspended_reason, suspended_by, time_format, sip_enabled, disk_trash_days, wiki_trash_days, temp_archive_days, owner_sees_private, canvas_trash_days, default_join_leave_sound_max, upload_burst, upload_per_hour, max_file_mb, require_two_factor FROM workspaces WHERE id = $1
 `
 
 func (q *Queries) GetWorkspace(ctx context.Context, id uuid.UUID) (Workspace, error) {
@@ -303,6 +307,7 @@ func (q *Queries) GetWorkspace(ctx context.Context, id uuid.UUID) (Workspace, er
 		&i.UploadBurst,
 		&i.UploadPerHour,
 		&i.MaxFileMb,
+		&i.RequireTwoFactor,
 	)
 	return i, err
 }
@@ -345,7 +350,7 @@ func (q *Queries) ListMemberNames(ctx context.Context, arg ListMemberNamesParams
 }
 
 const listMembers = `-- name: ListMembers :many
-SELECT m.workspace_id, m.user_id, m.role, m.nickname, m.joined_at, m.badge_id, m.achievement_count, m.last_active_at, m.sip_extension, m.sip_seen_at, u.id, u.email, u.password_hash, u.display_name, u.avatar_file_id, u.status_text, u.settings, u.created_at, u.disabled_at, u.status_emoji, u.status_expires_at, u.is_guest, u.guest_expires_at, u.timezone, u.email_verified_at, u.pending_email, u.locale, u.presence_status, u.presence_until, u.is_bot, u.birthday_day, u.birthday_month, u.birthday_year, u.birthday_hidden, u.event_reminders, u.event_reminders_dnd, u.storage_quota_bytes, u.work_start_min, u.work_end_min, u.work_days, u.hide_message_text_in_notifications, u.username, u.phone, u.task_notify_off, u.task_notify_bots, u.calendar_zones, u.deleted_at, u.voice_muted, u.voice_deafened, u.voice_mute_at,
+SELECT m.workspace_id, m.user_id, m.role, m.nickname, m.joined_at, m.badge_id, m.achievement_count, m.last_active_at, m.sip_extension, m.sip_seen_at, m.department_id, u.id, u.email, u.password_hash, u.display_name, u.avatar_file_id, u.status_text, u.settings, u.created_at, u.disabled_at, u.status_emoji, u.status_expires_at, u.is_guest, u.guest_expires_at, u.timezone, u.email_verified_at, u.pending_email, u.locale, u.presence_status, u.presence_until, u.is_bot, u.birthday_day, u.birthday_month, u.birthday_year, u.birthday_hidden, u.event_reminders, u.event_reminders_dnd, u.storage_quota_bytes, u.work_start_min, u.work_end_min, u.work_days, u.hide_message_text_in_notifications, u.username, u.phone, u.task_notify_off, u.task_notify_bots, u.calendar_zones, u.deleted_at, u.voice_muted, u.voice_deafened, u.voice_mute_at,
        coalesce((SELECT array_agg(mr.role_id ORDER BY wr.position DESC)
                  FROM member_roles mr JOIN workspace_roles wr ON wr.id = mr.role_id
                  WHERE mr.workspace_id = m.workspace_id AND mr.user_id = m.user_id), '{}')::uuid[] AS role_ids
@@ -380,6 +385,7 @@ func (q *Queries) ListMembers(ctx context.Context, workspaceID uuid.UUID) ([]Lis
 			&i.WorkspaceMember.LastActiveAt,
 			&i.WorkspaceMember.SipExtension,
 			&i.WorkspaceMember.SipSeenAt,
+			&i.WorkspaceMember.DepartmentID,
 			&i.User.ID,
 			&i.User.Email,
 			&i.User.PasswordHash,
@@ -433,7 +439,7 @@ func (q *Queries) ListMembers(ctx context.Context, workspaceID uuid.UUID) ([]Lis
 }
 
 const listOpenWorkspacesForUser = `-- name: ListOpenWorkspacesForUser :many
-SELECT w.id, w.slug, w.name, w.icon_file_id, w.visibility, w.owner_id, w.created_at, w.default_audio_bitrate_kbps, w.default_max_stream_preset, w.default_max_streams, w.storage_quota_bytes, w.storage_used_bytes, w.allow_self_nickname, w.default_camera_limit, w.suspended_at, w.suspended_reason, w.suspended_by, w.time_format, w.sip_enabled, w.disk_trash_days, w.wiki_trash_days, w.temp_archive_days, w.owner_sees_private, w.canvas_trash_days, w.default_join_leave_sound_max, w.upload_burst, w.upload_per_hour, w.max_file_mb FROM workspaces w
+SELECT w.id, w.slug, w.name, w.icon_file_id, w.visibility, w.owner_id, w.created_at, w.default_audio_bitrate_kbps, w.default_max_stream_preset, w.default_max_streams, w.storage_quota_bytes, w.storage_used_bytes, w.allow_self_nickname, w.default_camera_limit, w.suspended_at, w.suspended_reason, w.suspended_by, w.time_format, w.sip_enabled, w.disk_trash_days, w.wiki_trash_days, w.temp_archive_days, w.owner_sees_private, w.canvas_trash_days, w.default_join_leave_sound_max, w.upload_burst, w.upload_per_hour, w.max_file_mb, w.require_two_factor FROM workspaces w
 WHERE w.visibility = 'open'
   AND NOT EXISTS (SELECT 1 FROM workspace_members m WHERE m.workspace_id = w.id AND m.user_id = $1)
 ORDER BY w.name
@@ -478,6 +484,7 @@ func (q *Queries) ListOpenWorkspacesForUser(ctx context.Context, userID uuid.UUI
 			&i.UploadBurst,
 			&i.UploadPerHour,
 			&i.MaxFileMb,
+			&i.RequireTwoFactor,
 		); err != nil {
 			return nil, err
 		}
@@ -514,7 +521,7 @@ func (q *Queries) ListUserWorkspaceIDs(ctx context.Context, userID uuid.UUID) ([
 }
 
 const listUserWorkspaces = `-- name: ListUserWorkspaces :many
-SELECT w.id, w.slug, w.name, w.icon_file_id, w.visibility, w.owner_id, w.created_at, w.default_audio_bitrate_kbps, w.default_max_stream_preset, w.default_max_streams, w.storage_quota_bytes, w.storage_used_bytes, w.allow_self_nickname, w.default_camera_limit, w.suspended_at, w.suspended_reason, w.suspended_by, w.time_format, w.sip_enabled, w.disk_trash_days, w.wiki_trash_days, w.temp_archive_days, w.owner_sees_private, w.canvas_trash_days, w.default_join_leave_sound_max, w.upload_burst, w.upload_per_hour, w.max_file_mb FROM workspaces w
+SELECT w.id, w.slug, w.name, w.icon_file_id, w.visibility, w.owner_id, w.created_at, w.default_audio_bitrate_kbps, w.default_max_stream_preset, w.default_max_streams, w.storage_quota_bytes, w.storage_used_bytes, w.allow_self_nickname, w.default_camera_limit, w.suspended_at, w.suspended_reason, w.suspended_by, w.time_format, w.sip_enabled, w.disk_trash_days, w.wiki_trash_days, w.temp_archive_days, w.owner_sees_private, w.canvas_trash_days, w.default_join_leave_sound_max, w.upload_burst, w.upload_per_hour, w.max_file_mb, w.require_two_factor FROM workspaces w
 JOIN workspace_members m ON m.workspace_id = w.id
 WHERE m.user_id = $1
 ORDER BY m.joined_at
@@ -558,6 +565,7 @@ func (q *Queries) ListUserWorkspaces(ctx context.Context, userID uuid.UUID) ([]W
 			&i.UploadBurst,
 			&i.UploadPerHour,
 			&i.MaxFileMb,
+			&i.RequireTwoFactor,
 		); err != nil {
 			return nil, err
 		}
@@ -603,7 +611,7 @@ UPDATE workspace_members SET
     -- A member made a guest starts the guest inactivity clock now (ADR-0098).
     last_active_at = CASE WHEN $1::text = 'guest' AND role <> 'guest' THEN now() ELSE last_active_at END
 WHERE workspace_id = $3 AND user_id = $4
-RETURNING workspace_id, user_id, role, nickname, joined_at, badge_id, achievement_count, last_active_at, sip_extension, sip_seen_at
+RETURNING workspace_id, user_id, role, nickname, joined_at, badge_id, achievement_count, last_active_at, sip_extension, sip_seen_at, department_id
 `
 
 type UpdateMemberParams struct {
@@ -632,6 +640,7 @@ func (q *Queries) UpdateMember(ctx context.Context, arg UpdateMemberParams) (Wor
 		&i.LastActiveAt,
 		&i.SipExtension,
 		&i.SipSeenAt,
+		&i.DepartmentID,
 	)
 	return i, err
 }
@@ -651,7 +660,7 @@ UPDATE workspaces SET
     time_format                = coalesce($12, time_format),
     temp_archive_days          = coalesce($13, temp_archive_days)
 WHERE id = $14
-RETURNING id, slug, name, icon_file_id, visibility, owner_id, created_at, default_audio_bitrate_kbps, default_max_stream_preset, default_max_streams, storage_quota_bytes, storage_used_bytes, allow_self_nickname, default_camera_limit, suspended_at, suspended_reason, suspended_by, time_format, sip_enabled, disk_trash_days, wiki_trash_days, temp_archive_days, owner_sees_private, canvas_trash_days, default_join_leave_sound_max, upload_burst, upload_per_hour, max_file_mb
+RETURNING id, slug, name, icon_file_id, visibility, owner_id, created_at, default_audio_bitrate_kbps, default_max_stream_preset, default_max_streams, storage_quota_bytes, storage_used_bytes, allow_self_nickname, default_camera_limit, suspended_at, suspended_reason, suspended_by, time_format, sip_enabled, disk_trash_days, wiki_trash_days, temp_archive_days, owner_sees_private, canvas_trash_days, default_join_leave_sound_max, upload_burst, upload_per_hour, max_file_mb, require_two_factor
 `
 
 type UpdateWorkspaceParams struct {
@@ -718,6 +727,7 @@ func (q *Queries) UpdateWorkspace(ctx context.Context, arg UpdateWorkspaceParams
 		&i.UploadBurst,
 		&i.UploadPerHour,
 		&i.MaxFileMb,
+		&i.RequireTwoFactor,
 	)
 	return i, err
 }

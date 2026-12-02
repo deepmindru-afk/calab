@@ -19,6 +19,7 @@ import {
   TaskMilestoneProgressSchema,
   type Board,
   type BoardCategory,
+  type BoardProject,
   type BoardFeature,
   type BoardStatus,
   type BoardView,
@@ -44,6 +45,7 @@ import { t, type MessageKey } from '../i18n';
 import { ApiError } from '../lib/api/client';
 import { api } from '../lib/api/endpoints';
 import { approvedCount, blockedStatusIds, quorumOf, rejecters, statusPick } from '../lib/boards/approvals';
+import { planMissing, type PlanField } from '../lib/boards/plan';
 import { confirmAction } from '../components/Confirm';
 import { draftsOf, type AssigneeDraft } from '../lib/boards/assignees';
 import { toggleWatcher } from '../lib/boards/watchers';
@@ -209,6 +211,18 @@ export function applyBoardEvent(ev: DispatchEvent['event']): boolean {
       // Purged, or a scoped viewer lost the card (ADR-0059: TASK_DELETE without `purged` = the card is gone for him).
       const scoped = !!s.boards[ev.value.boardId]?.taskScoped;
       s.removeTask(ev.value.taskId);
+      // Its row leaves any parent's section list too: that list lives until the next GET.
+      useTaskDetails.setState((st) => {
+        let gone = false;
+        const byTask = { ...st.byTask };
+        for (const [id, d] of Object.entries(byTask)) {
+          if (d.subtasks.includes(ev.value.taskId)) {
+            byTask[id] = { ...d, subtasks: d.subtasks.filter((x) => x !== ev.value.taskId) };
+            gone = true;
+          }
+        }
+        return gone ? { byTask } : {};
+      });
       if (ev.value.purged || scoped) {
         useInbox.getState().removeTask(ev.value.taskId);
       }
@@ -241,6 +255,8 @@ export function applyBoardEvent(ev: DispatchEvent['event']): boolean {
 
 function onTask(task: Task): void {
   const s = useBoards.getState();
+  // Read on any of my devices (PUT …/read answers with my view of the task): its notices are read (ADR-0176).
+  if (task.viewerState && !task.unread) useInbox.getState().readTasks([task.id]);
   if (s.recentRefs[task.id]) s.renameRecent(task.id, recentRef(task));
   // Tasks of boards not loaded are kept only when something shows them (panel, my tasks, a
   // subtask list): otherwise the store would grow with every event of every board.
@@ -251,7 +267,40 @@ function onTask(task: Task): void {
     else if (task.completedAt && s.unread[task.id]) s.setUnread(task.workspaceId, ids.filter((id) => id !== task.id));
     return;
   }
+  // Before the upsert: a re-parent (a teammate's «Отметить как», the properties picker elsewhere)
+  // is the diff between the kept parent and the new one.
+  const was = s.tasks[task.id];
   s.upsertTask(task);
+  // A subtask born under a parent whose page is open (a teammate's create, ⌘⇧O elsewhere) joins
+  // the section's list the same way — the ring is already live through TASK_UPDATE, without this
+  // the section showed 1/4 with a single row.
+  if (was?.parentId !== task.parentId) moveSubtaskRow(task.id, was?.parentId, task.parentId);
+}
+
+/**
+ * A task gained, lost or changed its parent: its row moves between the parents' «Подзадачи» lists,
+ * which only GET answers fill otherwise (the ring counters are live through TASK_UPDATE). The
+ * lists of parents not loaded this session stay as they are — a GET fills them.
+ */
+function moveSubtaskRow(taskId: string, from: string | undefined, to: string | undefined): void {
+  const a = from || undefined; // '' (proto's "no parent") and undefined are the same here
+  const b = to || undefined;
+  if (a === b) return;
+  useTaskDetails.setState((st) => {
+    const byTask = { ...st.byTask };
+    let moved = false;
+    const old = a !== undefined ? byTask[a] : undefined;
+    if (a !== undefined && old?.subtasks.includes(taskId)) {
+      byTask[a] = { ...old, subtasks: old.subtasks.filter((x) => x !== taskId) };
+      moved = true;
+    }
+    const fresh = b !== undefined ? byTask[b] : undefined;
+    if (b !== undefined && fresh && !fresh.subtasks.includes(taskId)) {
+      byTask[b] = { ...fresh, subtasks: [...fresh.subtasks, taskId] };
+      moved = true;
+    }
+    return moved ? { byTask } : {};
+  });
 }
 
 /** The task's last notice (not my own action): why «Непрочитанное» lists it. */
@@ -268,8 +317,8 @@ function lastNotice(n: TaskNotice, at: number): LastNotice {
   return { kind: n.kind, actorId: n.actorId, text: n.text, reRequested: n.reRequested, dueOn: n.dueOn, daysLeft: n.daysLeft, at };
 }
 
-function recentRef(t: Pick<Task, 'workspaceId' | 'key' | 'title' | 'boardId'>): RecentRef {
-  return { workspaceId: t.workspaceId, key: t.key, title: t.title, boardId: t.boardId };
+function recentRef(t: Pick<Task, 'workspaceId' | 'key' | 'title' | 'boardId' | 'dueOn'>): RecentRef {
+  return { workspaceId: t.workspaceId, key: t.key, title: t.title, boardId: t.boardId, dueOn: t.dueOn };
 }
 
 const recentInflight = new Set<string>();
@@ -291,8 +340,9 @@ export async function loadRecent(workspaceId: string, force = false): Promise<vo
       if (!e.notice) continue;
       entries.push({
         taskId: e.taskId,
-        ref: { workspaceId: e.workspaceId, key: e.taskKey, title: e.taskTitle, boardId: e.boardId },
+        ref: { workspaceId: e.workspaceId, key: e.taskKey, title: e.taskTitle, boardId: e.boardId, dueOn: e.taskDueOn },
         notice: lastNotice(e.notice, e.createdAt ? timestampMs(e.createdAt) : 0),
+        seenAt: e.openedAt ? timestampMs(e.openedAt) : 0,
       });
     }
     useBoards.getState().setRecent(workspaceId, entries, since);
@@ -322,8 +372,11 @@ export function inboxNotice(u: TaskUpdate): void {
       taskId: task.id,
       taskKey: task.key,
       taskTitle: task.title,
+      boardName: useBoards.getState().boards[task.boardId]?.name ?? '',
       notice: n,
       createdAt: timestampNow(),
+      // My view of the task decides (a recipient without a subscription row reads it as read, ADR-0176).
+      unread: task.viewerState ? task.unread : true,
     }),
   );
 }
@@ -551,6 +604,7 @@ export async function loadTask(taskId: string): Promise<Task | null> {
     const r = await boardsApi.tasks.get(taskId);
     applyTaskResponse(r, true);
     if (r.task?.unread) void markTaskRead(r.task);
+    else if (r.task?.subscribed) markTaskOpened(r.task.id);
     return r.task ?? null;
   } catch (e) {
     if (e instanceof ApiError && e.status === 404) {
@@ -582,16 +636,64 @@ export async function dismissRecentTask(taskId: string): Promise<void> {
   }
 }
 
-/** Clears a task's unread mark by id (the inbox ✕, CBF-155): a no-op for a read task. */
+/**
+ * Clears a task's unread mark by id (the inbox ✕, CBF-155): a no-op for a read task — read in the
+ * boards' set and in its inbox notices (a closed task is only in the latter, ADR-0176).
+ */
 export function markTaskReadById(taskId: string): void {
   const s = useBoards.getState();
-  if (s.unread[taskId] === undefined) return;
+  if (s.unread[taskId] === undefined && !useInbox.getState().notices.some((e) => e.unread && e.taskId === taskId)) return;
   const task = s.tasks[taskId];
   if (task) void markTaskRead(task);
-  else void boardsApi.tasks.markRead(taskId).catch((e: unknown) => log.warn('task read failed', e));
+  else {
+    applyTasksRead([taskId]);
+    void boardsApi.tasks.markRead(taskId).catch((e: unknown) => log.warn('task read failed', e));
+  }
+}
+
+/**
+ * Tasks read elsewhere — «Прочитать всё», INBOX_READ (ADR-0176): their unread marks go from the
+ * boards (store tasks and the unread set) and from the inbox notices, without a request.
+ */
+export function applyTasksRead(taskIds: readonly string[]): void {
+  useInbox.getState().readTasks(taskIds);
+  const s = useBoards.getState();
+  const byWs = new Map<string, string[]>();
+  for (const id of taskIds) {
+    const task = s.tasks[id];
+    if (task?.unread) s.upsertTask({ ...task, unread: false, viewerState: true });
+    const ws = useBoards.getState().unread[id];
+    if (ws !== undefined) byWs.set(ws, [...(byWs.get(ws) ?? []), id]);
+  }
+  for (const [ws, ids] of byWs) {
+    const st = useBoards.getState();
+    st.setUnread(ws, unreadIds(st, ws).filter((x) => !ids.includes(x)));
+  }
+}
+
+/**
+ * Opening a read task still records the open (PUT …/read sets task_subscribers.opened_at): the
+ * «по времени просмотра» order of «Недавние» (CBF-223) follows it, here at once and on my other
+ * devices after a reload. A subscribed task only — the server keeps no view of any other.
+ */
+function markTaskOpened(taskId: string): void {
+  useBoards.getState().markRecentSeen(taskId, Date.now());
+  void boardsApi.tasks.markRead(taskId).catch((e: unknown) => log.warn('task open failed', e));
+}
+
+/**
+ * A task the card shows again without a fetch (TaskView keeps tasks loaded this session): the
+ * open is still recorded for «Недавние» (CBF-223), when I am subscribed and it is read (an
+ * unread one is fetched and read by loadTask).
+ */
+export function noteTaskOpened(taskId: string): void {
+  const task = useBoards.getState().tasks[taskId];
+  if (task?.viewerState && task.subscribed && !task.unread) markTaskOpened(taskId);
 }
 
 async function markTaskRead(task: Task): Promise<void> {
+  useBoards.getState().markRecentSeen(task.id, Date.now());
+  useInbox.getState().readTasks([task.id]);
   useBoards.getState().upsertTask({ ...task, unread: false, viewerState: true });
   try {
     await boardsApi.tasks.markRead(task.id);
@@ -736,6 +838,8 @@ export interface TaskPatch {
   milestoneId?: string;
   /** A subtask's milestone: one of its parent's (ADR-0063); '' = none. */
   taskMilestoneId?: string;
+  /** The task's project (ADR-0175); '' = none. */
+  projectId?: string;
   labelIds?: string[];
 }
 
@@ -754,6 +858,8 @@ const FEATURE_FIELD: Record<string, MessageKey> = {
   milestoneId: 'boards.f.milestone',
   milestones: 'boards.feat.milestones',
   taskMilestoneId: 'boards.feat.milestones',
+  projectId: 'boards.f.project',
+  projects: 'boards.feat.projects',
   parentId: 'boards.subtasks',
   relatedId: 'boards.relations',
   attachmentIds: 'boards.feat.attachments',
@@ -779,7 +885,9 @@ export function reportFeatureError(e: unknown, workspaceId?: string): boolean {
 
 function fail(e: unknown, task?: Task): void {
   if (reportFeatureError(e, task?.workspaceId)) return;
-  if (e instanceof ApiError && e.reason === 'TASK_APPROVAL_REQUIRED' && task) toast.error(gateText(task, e.extra.used, e.extra.limit));
+  if (e instanceof ApiError && e.reason === 'PLAN_REQUIRED') toast.error(planText(e.field === 'dueOn' ? 'dueOn' : 'estimate'));
+  else if (e instanceof ApiError && e.reason === 'HUMANS_ONLY') toast.error(t('boards.humans.refused'));
+  else if (e instanceof ApiError && e.reason === 'TASK_APPROVAL_REQUIRED' && task) toast.error(gateText(task, e.extra.used, e.extra.limit));
   else if (e instanceof ApiError && e.status === 403) toast.error(t('boards.err.forbidden'));
   else toast.fail(e, t('boards.err.save'));
 }
@@ -794,10 +902,23 @@ export function gateText(task: Pick<Task, 'workspaceId' | 'approvers' | 'approva
   return t('boards.gate.pending', { n: used ?? approvedCount(task), m: limit ?? quorumOf(task) });
 }
 
-/** A status change the approval gate refuses: a toast, nothing is sent (the server would say 409). */
-function gated(task: Task, statusId: string): boolean {
+/** Why a task may not start yet (ADR-0171): the estimate or the due date is missing. */
+function planText(field: PlanField): string {
+  return field === 'estimate' ? t('boards.plan.needEstimate') : t('boards.plan.needDue');
+}
+
+/**
+ * A status change the server would refuse: the approval gate (ADR-0049) or the plan gate
+ * (ADR-0171) — a toast, nothing is sent. `next` are the values set in the same change.
+ */
+function gated(task: Task, statusId: string, next: Partial<Pick<Task, 'estimate' | 'dueOn'>> = {}): boolean {
   if (statusId === task.statusId) return false;
   const board = useBoards.getState().boards[task.boardId];
+  const missing = planMissing(task, board, statusId, next);
+  if (missing) {
+    toast.error(planText(missing));
+    return true;
+  }
   if (!blockedStatusIds(task, board?.statuses ?? [], board?.approvalGate).has(statusId)) return false;
   toast.error(gateText(task));
   return true;
@@ -811,7 +932,11 @@ export async function updateTask(taskId: string, patch: TaskPatch, overrideAppro
   const s = useBoards.getState();
   const prev = s.tasks[taskId];
   if (!prev) return;
-  if (patch.statusId !== undefined && !overrideApproval && gated(prev, patch.statusId)) return;
+  if (patch.statusId !== undefined && !overrideApproval && gated(prev, patch.statusId, patch)) return;
+  // A re-parent (the properties picker, «Отметить как…»): the parents' «Подзадачи» lists move
+  // with the optimistic card, and back with the rollback.
+  const reParent = patch.parentId !== undefined && patch.parentId !== prev.parentId;
+  if (reParent) moveSubtaskRow(taskId, prev.parentId, patch.parentId);
   s.upsertTask({ ...prev, ...patch });
   try {
     const r = await boardsApi.tasks.update(taskId, { ...wireOf(patch), ...(overrideApproval ? { overrideApproval } : {}) });
@@ -819,6 +944,7 @@ export async function updateTask(taskId: string, patch: TaskPatch, overrideAppro
   } catch (e) {
     const cur = useBoards.getState().tasks[taskId];
     if (cur) useBoards.getState().upsertTask({ ...cur, ...pick(prev, Object.keys(patch) as (keyof TaskPatch)[]) });
+    if (reParent) moveSubtaskRow(taskId, patch.parentId, prev.parentId);
     fail(e, cur ?? prev);
   }
 }
@@ -960,6 +1086,7 @@ export async function createTask(boardId: string, init: MessageInitShape<typeof 
   } catch (e) {
     if (e instanceof ApiError && e.reason === 'BOARD_TASK_LIMIT') toast.error(t('boards.err.taskLimit'));
     else if (e instanceof ApiError && e.reason === 'TASK_APPROVAL_REQUIRED') toast.error(t('boards.err.createApproval'));
+    else if (e instanceof ApiError && e.reason === 'PLAN_REQUIRED') toast.error(planText(e.field === 'dueOn' ? 'dueOn' : 'estimate'));
     else if (e instanceof ApiError && e.status === 422 && (e.field?.startsWith('approverIds') || e.field === 'approvalRequired')) toast.error(approversError(e));
     else fail(e);
   }
@@ -1027,6 +1154,7 @@ export async function duplicateTask(taskId: string): Promise<Task | null> {
     estimate: src.estimate,
     parentId: src.parentId,
     milestoneId: src.milestoneId,
+    projectId: src.projectId,
     afterTaskId: duplicateAfterId(src, statusId),
   });
 }
@@ -1196,6 +1324,54 @@ async function removeCall(p: Promise<void>, boardId: string): Promise<boolean> {
 export const deleteStatus = (boardId: string, id: string, moveTo: string): Promise<boolean> => removeCall(boardsApi.statuses.remove(boardId, id, moveTo), boardId);
 export const deleteLabel = (boardId: string, id: string): Promise<boolean> => removeCall(boardsApi.labels.remove(boardId, id), boardId);
 export const deleteMilestone = (boardId: string, id: string): Promise<boolean> => removeCall(boardsApi.milestones.remove(boardId, id), boardId);
+
+// ------------------------------------------------------------------ projects (ADR-0175)
+
+function projectFail(e: unknown): void {
+  if (e instanceof ApiError && e.reason === 'BOARD_PROJECT_EXISTS') toast.error(t('projects.err.exists'));
+  else if (e instanceof ApiError && e.reason === 'BOARD_PROJECT_LIMIT') toast.error(t('projects.err.limit'));
+  else if (e instanceof ApiError && e.status === 422 && (e.field === 'targetOn' || e.field === 'target_on')) toast.error(t('projects.err.dates'));
+  else boardFail(e);
+}
+
+async function projectCall(p: Promise<{ board?: Board | undefined }>): Promise<Board | null> {
+  try {
+    const r = await p;
+    if (r.board) useBoards.getState().upsertBoard(r.board);
+    return r.board ?? null;
+  } catch (e) {
+    projectFail(e);
+    return null;
+  }
+}
+
+/** The board's projects with description and progress (GET, VIEW_BOARD); null on a failure (no toast). */
+export async function listProjects(boardId: string, signal?: AbortSignal): Promise<BoardProject[] | null> {
+  try {
+    return (await boardsApi.projects.list(boardId, signal)).projects;
+  } catch (e) {
+    if (!signal?.aborted) log.warn('board projects failed', e);
+    return null;
+  }
+}
+export const createProject = (boardId: string, init: Parameters<typeof boardsApi.projects.create>[1]): Promise<Board | null> => projectCall(boardsApi.projects.create(boardId, init));
+export const updateProject = (boardId: string, id: string, init: Parameters<typeof boardsApi.projects.update>[2]): Promise<Board | null> =>
+  projectCall(boardsApi.projects.update(boardId, id, init));
+export const deleteProject = (boardId: string, id: string): Promise<boolean> => projectCall(boardsApi.projects.remove(boardId, id)).then((b) => !!b);
+
+/** «Превратить в проект» (ADR-0175 §7): true when the server took it; the moved subtasks come as TASK_UPDATE. */
+export async function convertTaskToProject(taskId: string): Promise<boolean> {
+  try {
+    const r = await boardsApi.tasks.convertToProject(taskId);
+    if (r.board) useBoards.getState().upsertBoard(r.board);
+    toast.success(t('projects.converted', { name: r.project?.name ?? '', n: r.moved }));
+    return true;
+  } catch (e) {
+    if (e instanceof ApiError && e.status === 403) toast.error(t('boards.err.forbidden'));
+    else projectFail(e);
+    return false;
+  }
+}
 
 /** The workspace's archived boards (those the viewer manages: the server lists only them). */
 export async function listArchivedBoards(workspaceId: string): Promise<Board[]> {

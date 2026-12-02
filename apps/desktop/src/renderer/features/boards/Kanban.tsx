@@ -1,6 +1,6 @@
-import { statusShown } from '../../lib/boards/completion';
+import { isRecentCompletion, statusShown, taskShown } from '../../lib/boards/completion';
 import * as Dropdown from '../../components/radix/dropdown-menu';
-import { BoardStatusType, type BoardStatus } from '@calaba/protocol';
+import { BoardFeature, BoardStatusType, type BoardStatus } from '@calaba/protocol';
 import { ChevronDown, ChevronRight, Ellipsis, EyeOff, Palette, Plus, Star, Trash2, Eye, Shapes } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
@@ -11,16 +11,17 @@ import { Button, Modal, Select, Tip, cx } from '../../components/ui';
 import { t } from '../../i18n';
 import { blockedStatusIds } from '../../lib/boards/approvals';
 import type { FilterState, MatchCtx } from '../../lib/boards/filter';
-import { sortOn } from '../../lib/boards/features';
+import { featureOn, pointsOf, sortOn } from '../../lib/boards/features';
 import { dropIndex } from '../../lib/boards/position';
 import { wheelToScrollX } from '../../lib/boards/wheelX';
 import { createStatus, deleteStatus, gateText, moveStatus, moveTask, updateStatus } from '../../services/boards';
 import { taskPermsOf, useBoards } from '../../stores/boards';
 import { myUserId } from '../../stores/session';
-import { prefsOf, useBoardsUi, type BoardPrefs } from '../../stores/boardsUi';
+import { prefsOf, subtasksShown, useBoardsUi, type BoardPrefs } from '../../stores/boardsUi';
 import { toast } from '../../stores/toasts';
 import { menuBox, menuItem, menuSeparator } from '../shell/menu';
-import { columnsOf, hasBit, mayEditBoardItems, visibleColumn, CREATE_TASKS } from './model';
+import { columnsOf, doneType, hasBit, mayEditBoardItems, visibleColumn, CREATE_TASKS } from './model';
+import { PointsBadge } from './PointsBadge';
 import { TaskCard } from './TaskCard';
 import { sortColumnIds } from './columnSort';
 import { useDisabledFeatures, useMatchCtx } from './useBoardView';
@@ -66,6 +67,8 @@ export function Kanban({ boardId, workspaceId }: { boardId: string; workspaceId:
   const perms = useBoards((s) => s.boards[boardId]?.permissions);
   const ctx = useMatchCtx(boardId);
   const disabled = useDisabledFeatures(boardId);
+  // «Показывать подзадачи» off: cards of subtasks are not shown (SUBTASKS off: the pref is ignored).
+  const noSubs = featureOn(disabled, BoardFeature.SUBTASKS) && !subtasksShown(prefs);
   // A non-manual view sort orders the columns: cards keep status drag, but no in-column reorder.
   const sort = sortOn(prefs.sort, disabled) ? prefs.sort : 'manual';
   const sorted = sort !== 'manual';
@@ -123,8 +126,11 @@ export function Kanban({ boardId, workspaceId }: { boardId: string; workspaceId:
 
   const dropCard = (id: string, tgt: CardTarget): void => {
     const s = useBoards.getState();
-    const f = prefsOf(useBoardsUi.getState(), boardId).filter;
-    const visible = visibleColumn(s, boardId, tgt.statusId, f, ctx).filter((x) => x !== id);
+    const p = prefsOf(useBoardsUi.getState(), boardId);
+    const f = p.filter;
+    // Read at drop time (the drag effect keeps its first closure).
+    const ns = featureOn(s.boards[boardId]?.disabledFeatures, BoardFeature.SUBTASKS) && !subtasksShown(p);
+    const visible = visibleColumn(s, boardId, tgt.statusId, f, ctx, ns).filter((x) => x !== id);
     const afterId = visible[tgt.index - 1] ?? '';
     const beforeId = visible[tgt.index] ?? '';
     const task = s.tasks[id];
@@ -135,7 +141,7 @@ export function Kanban({ boardId, workspaceId }: { boardId: string; workspaceId:
     }
     // Dropped where it was: nothing to send.
     if (task.statusId === tgt.statusId) {
-      const all = visibleColumn(s, boardId, tgt.statusId, f, ctx);
+      const all = visibleColumn(s, boardId, tgt.statusId, f, ctx, ns);
       const at = all.indexOf(id);
       if (at >= 0 && (all[at - 1] ?? '') === afterId && (all[at + 1] ?? '') === beforeId) return;
     }
@@ -325,6 +331,7 @@ export function Kanban({ boardId, workspaceId }: { boardId: string; workspaceId:
           workspaceId={workspaceId}
           status={s}
           filter={prefs.filter}
+          noSubs={noSubs}
           sort={sort}
           ctx={ctx}
           manage={manage}
@@ -340,7 +347,7 @@ export function Kanban({ boardId, workspaceId }: { boardId: string; workspaceId:
       ))}
       {sorted ? <SortHint /> : null}
       {manage ? <AddColumn boardId={boardId} /> : null}
-      {cols.hidden.length ? <HiddenColumns boardId={boardId} list={cols.hidden} filter={prefs.filter} ctx={ctx} /> : null}
+      {cols.hidden.length ? <HiddenColumns boardId={boardId} list={cols.hidden} filter={prefs.filter} noSubs={noSubs} ctx={ctx} /> : null}
       {colLine !== null && colTarget !== null ? <div aria-hidden className="pointer-events-none absolute inset-y-3 z-10 w-0.5 rounded-full bg-accent" style={{ left: colLine }} data-testid="column-drop-line" /> : null}
       {drag
         ? createPortal(
@@ -391,6 +398,7 @@ const KanbanColumn = memo(function KanbanColumn({
   workspaceId,
   status,
   filter,
+  noSubs,
   sort,
   ctx,
   manage,
@@ -407,6 +415,7 @@ const KanbanColumn = memo(function KanbanColumn({
   workspaceId: string;
   status: BoardStatus;
   filter: FilterState;
+  noSubs: boolean;
   sort: BoardPrefs['sort'];
   ctx: MatchCtx;
   manage: boolean;
@@ -420,7 +429,19 @@ const KanbanColumn = memo(function KanbanColumn({
   onHeaderPointerDown: (e: ReactPointerEvent, statusId: string) => void;
   statuses: readonly BoardStatus[];
 }): ReactNode {
-  const ids = useBoards(useShallow((s) => sortColumnIds(visibleColumn(s, boardId, status.id, filter, ctx), s.tasks, sort)));
+  const completion = useBoardsUi((s) => prefsOf(s, boardId).completion);
+  const ids = useBoards(
+    useShallow((s) => {
+      const list = visibleColumn(s, boardId, status.id, filter, ctx, noSubs);
+      // «Завершённые за день / неделю / месяц» (CBF-229): a done column keeps only the tasks completed within the window.
+      const cut = isRecentCompletion(completion) && doneType(status.type);
+      const now = Date.now();
+      return sortColumnIds(cut ? list.filter((id) => { const x = s.tasks[id]; return !!x && taskShown(completion, x, now); }) : list, s.tasks, sort);
+    }),
+  );
+  // ADR-0171: the story points the column holds (a primitive: a title edit does not re-render it).
+  const estimates = featureOn(useDisabledFeatures(boardId), BoardFeature.ESTIMATE);
+  const points = useBoards((s) => (estimates ? pointsOf(s.tasks, ids) : 0));
   const shown = draggingId ? ids.filter((x) => x !== draggingId) : ids;
   const virtual = ids.length > VIRTUAL_MIN;
   const add = (): void => useBoardsUi.getState().openCreate({ boardId, statusId: status.id });
@@ -445,7 +466,7 @@ const KanbanColumn = memo(function KanbanColumn({
       aria-label={status.name}
       data-testid="kanban-column"
     >
-      <ColumnHeader boardId={boardId} status={status} count={ids.length} manage={manage} canCreate={canCreate} onAdd={add} onPointerDown={onHeaderPointerDown} statuses={statuses} />
+      <ColumnHeader boardId={boardId} status={status} count={ids.length} points={points} manage={manage} canCreate={canCreate} onAdd={add} onPointerDown={onHeaderPointerDown} statuses={statuses} />
       <div className="scrollbar-thin relative flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto px-1.5 pb-1.5" data-column-list>
         {virtual ? (
           <Virtuoso style={{ height: '100%' }} data={shown} computeItemKey={(_, id) => id} itemContent={(i, id) => <div className="pb-1.5">{card(id, i)}</div>} increaseViewportBy={400} />
@@ -476,6 +497,7 @@ function ColumnHeader({
   boardId,
   status,
   count,
+  points,
   manage,
   canCreate,
   onAdd,
@@ -485,6 +507,7 @@ function ColumnHeader({
   boardId: string;
   status: BoardStatus;
   count: number;
+  points: number;
   manage: boolean;
   canCreate: boolean;
   onAdd: () => void;
@@ -517,6 +540,7 @@ function ColumnHeader({
       <span className="text-caption tabular-nums text-muted" data-testid="column-count">
         {count}
       </span>
+      {points ? <PointsBadge n={points} /> : null}
       {status.isDefault ? (
         <Tip label={t('boards.defaultStatus')}>
           <Star className="size-3 text-faint" aria-label={t('boards.defaultStatus')} />
@@ -703,7 +727,7 @@ function AddColumn({ boardId }: { boardId: string }): ReactNode {
 }
 
 /** «Скрытые» (Linear): hidden columns with their counts; a click shows the column again. */
-function HiddenColumns({ boardId, list, filter, ctx }: { boardId: string; list: BoardStatus[]; filter: FilterState; ctx: MatchCtx }): ReactNode {
+function HiddenColumns({ boardId, list, filter, noSubs, ctx }: { boardId: string; list: BoardStatus[]; filter: FilterState; noSubs: boolean; ctx: MatchCtx }): ReactNode {
   const [open, setOpen] = useState(true);
   return (
     <div className="flex w-[220px] shrink-0 flex-col gap-1.5 pt-1" data-testid="hidden-columns">
@@ -712,14 +736,21 @@ function HiddenColumns({ boardId, list, filter, ctx }: { boardId: string; list: 
         {t('boards.hiddenColumns')}
       </button>
       {open
-        ? list.map((s) => <HiddenColumn key={s.id} boardId={boardId} status={s} filter={filter} ctx={ctx} />)
+        ? list.map((s) => <HiddenColumn key={s.id} boardId={boardId} status={s} filter={filter} noSubs={noSubs} ctx={ctx} />)
         : null}
     </div>
   );
 }
 
-function HiddenColumn({ boardId, status, filter, ctx }: { boardId: string; status: BoardStatus; filter: FilterState; ctx: MatchCtx }): ReactNode {
-  const n = useBoards((s) => visibleColumn(s, boardId, status.id, filter, ctx).length);
+function HiddenColumn({ boardId, status, filter, noSubs, ctx }: { boardId: string; status: BoardStatus; filter: FilterState; noSubs: boolean; ctx: MatchCtx }): ReactNode {
+  const completion = useBoardsUi((s) => prefsOf(s, boardId).completion);
+  const n = useBoards((s) => {
+    const list = visibleColumn(s, boardId, status.id, filter, ctx, noSubs);
+    // The same recency window as the column itself, so the strip's count matches its cards.
+    if (!isRecentCompletion(completion) || !doneType(status.type)) return list.length;
+    const now = Date.now();
+    return list.filter((id) => { const x = s.tasks[id]; return !!x && taskShown(completion, x, now); }).length;
+  });
   const show = (): void => {
     const p = prefsOf(useBoardsUi.getState(), boardId);
     // A column hidden by the completion filter: showing it switches the filter to «Все».

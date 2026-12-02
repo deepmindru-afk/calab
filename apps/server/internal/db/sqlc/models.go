@@ -11,6 +11,16 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+type AccountSecurityEvent struct {
+	ID        uuid.UUID
+	UserID    uuid.UUID
+	Kind      string
+	SessionID *uuid.UUID
+	Ip        string
+	UserAgent string
+	CreatedAt time.Time
+}
+
 type Achievement struct {
 	ID             uuid.UUID
 	Title          string
@@ -399,6 +409,8 @@ type Board struct {
 	AiInstruction              string
 	AiFindDuplicates           bool
 	ApprovalGateOff            bool
+	HumansOnly                 bool
+	PlanRequired               bool
 }
 
 type BoardCategory struct {
@@ -478,6 +490,21 @@ type BoardPermission struct {
 	TargetID   string
 	Allow      int64
 	Deny       int64
+}
+
+type BoardProject struct {
+	ID          uuid.UUID
+	BoardID     uuid.UUID
+	Name        string
+	Description string
+	Status      string
+	LeadID      *uuid.UUID
+	StartOn     pgtype.Date
+	TargetOn    pgtype.Date
+	Position    int32
+	CreatedBy   *uuid.UUID
+	CreatedAt   time.Time
+	UpdatedAt   time.Time
 }
 
 type BoardRelease struct {
@@ -806,6 +833,13 @@ type CanvasVersion struct {
 	Authors   []uuid.UUID
 	CreatedAt time.Time
 	StateHash []byte
+}
+
+type Department struct {
+	ID          uuid.UUID
+	WorkspaceID uuid.UUID
+	Name        string
+	CreatedAt   time.Time
 }
 
 type DirectoryObject struct {
@@ -1433,6 +1467,10 @@ type PushDevice struct {
 	CreatedAt            time.Time
 	UpdatedAt            time.Time
 	ExpiresAt            time.Time
+	WebP256dh            []byte
+	WebAuth              []byte
+	UserAgent            *string
+	LastSuccessAt        *time.Time
 }
 
 type PushIntent struct {
@@ -1626,6 +1664,7 @@ type Session struct {
 	AuthorityVersion        int64
 	Scope                   *string
 	McpClientID             *string
+	SecondFactorAt          *time.Time
 }
 
 type SessionWorkspaceAssurance struct {
@@ -1913,6 +1952,7 @@ type Task struct {
 	ArchivedAt       *time.Time
 	ApprovalRequired int16
 	TaskMilestoneID  *uuid.UUID
+	ProjectID        *uuid.UUID
 }
 
 type TaskActivity struct {
@@ -2075,6 +2115,7 @@ type TaskSubscriber struct {
 	NotifiedAt *time.Time
 	SeenAt     *time.Time
 	Watcher    bool
+	OpenedAt   *time.Time
 }
 
 type User struct {
@@ -2145,6 +2186,12 @@ type UserNote struct {
 	UpdatedAt time.Time
 }
 
+type UserRecoveryCode struct {
+	UserID   uuid.UUID
+	CodeHash []byte
+	UsedAt   *time.Time
+}
+
 type UserReport struct {
 	ID           uuid.UUID
 	WorkspaceID  uuid.UUID
@@ -2165,6 +2212,14 @@ type UserStickerPack struct {
 	PackID   uuid.UUID
 	Position int32
 	AddedAt  time.Time
+}
+
+type UserTwoFactor struct {
+	UserID       uuid.UUID
+	SecretSealed []byte
+	ConfirmedAt  *time.Time
+	LastStep     int64
+	CreatedAt    time.Time
 }
 
 type WikiActivity struct {
@@ -2212,6 +2267,7 @@ type WikiPage struct {
 	TrashedAt   *time.Time
 	TrashedBy   *uuid.UUID
 	TrashedRoot bool
+	Markdown    *string
 }
 
 type WikiPageFile struct {
@@ -2304,6 +2360,7 @@ type Workspace struct {
 	UploadBurst              *int32
 	UploadPerHour            *int32
 	MaxFileMb                *int32
+	RequireTwoFactor         bool
 }
 
 type WorkspaceAdminLog struct {
@@ -2538,6 +2595,7 @@ type WorkspaceMember struct {
 	LastActiveAt     *time.Time
 	SipExtension     string
 	SipSeenAt        time.Time
+	DepartmentID     *uuid.UUID
 }
 
 type WorkspaceNotificationSetting struct {

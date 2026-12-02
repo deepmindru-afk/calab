@@ -80,7 +80,7 @@ import {
 import { onCommentDelete, onCommentUpsert } from './eventComments';
 import { useEventComments } from '../stores/eventComments';
 import { applyReadyAdmissions, onAdmissionEvent } from '../features/guests/services/admissions';
-import { applyBoardEvent, applySnapshotBoards, dropWorkspaceBoards, onBoardsReady, restoreTaskRooms } from './boards';
+import { applyBoardEvent, applySnapshotBoards, applyTasksRead, dropWorkspaceBoards, onBoardsReady, restoreTaskRooms } from './boards';
 import { onDiskItemRemove, onDiskItemUpsert, onWorkspaceStorage } from './disk';
 import { useDisk } from '../stores/disk';
 import { onWikiPageRemove, onWikiPageUpsert } from './wiki';
@@ -499,6 +499,10 @@ export function applyDispatch(ev: DispatchEvent): void {
     case 'badgeDelete':
       useWorkspaces.getState().removeBadge(e.value.workspaceId, e.value.badgeId);
       return;
+    // Departments (ADR-0174): the whole list; members that lost a deleted one came just before.
+    case 'workspaceDepartmentsUpdate':
+      useWorkspaces.getState().setDepartments(e.value.workspaceId, e.value.departments);
+      return;
     // The workspace's achievement catalog changed (ADR-0061 amendment 1): mounted users refetch
     // it (ETag → usually 304), the rest of the cache turns stale.
     case 'workspaceAchievementsUpdate':
@@ -541,6 +545,10 @@ export function applyDispatch(ev: DispatchEvent): void {
       useBlocks.getState().setOne(e.value.userId, e.value.blocked);
       return;
     // The inbox ✕ on any of my devices (CBF-155, ADR-0163).
+    // Tasks read on any of my devices (ADR-0176): «Прочитать всё», MCP inbox read=.
+    case 'inboxRead':
+      applyTasksRead(e.value.taskIds);
+      return;
     case 'inboxDismiss':
       useInbox.getState().dismiss([...e.value.messageIds, ...e.value.noticeIds]);
       // The ✕ of a «Недавние» row: the task's notices are gone for good (CBF-179).

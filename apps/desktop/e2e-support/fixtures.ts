@@ -67,6 +67,7 @@ import {
   type SipContact,
   type SipSettings,
   type Badge,
+  type Department,
   type WorkspaceBackground,
   type Sound,
   type Session,
@@ -94,7 +95,7 @@ import { avatarPicture, cardPicture, encodePng } from './png';
 export type Scenario = 'data' | 'empty' | 'marketing';
 export const SCENARIOS: readonly Scenario[] = ['data', 'empty', 'marketing'];
 
-const KIND = { user: 1, workspace: 2, room: 3, message: 4, file: 5, invite: 6, session: 7, category: 8, role: 9, sticker: 10, stickerPack: 11, badge: 12, background: 13, sound: 14, event: 15 } as const;
+const KIND = { user: 1, workspace: 2, room: 3, message: 4, file: 5, invite: 6, session: 7, category: 8, role: 9, sticker: 10, stickerPack: 11, badge: 12, background: 13, sound: 14, event: 15, dept: 16 } as const;
 export type IdKind = keyof typeof KIND;
 
 export function mockId(kind: IdKind, n: number): string {
@@ -379,6 +380,32 @@ export interface BotRec {
 /** The code every mock email «contains» (verification, email change, password reset). */
 export const MOCK_EMAIL_CODE = '123456';
 
+/**
+ * Two-factor authentication of the mock (ADR-0178): a fixed secret (stable QR code and key in the
+ * screenshots), the one TOTP code it accepts and the fixed recovery codes it hands out.
+ */
+export const MOCK_TOTP_SECRET = 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP';
+export const MOCK_TOTP_CODE = '246810';
+export const MOCK_RECOVERY_CODES = [
+  '7K2M-9QXP-4HNB-WC3R',
+  'D8FT-2RVJ-6YKQ-M5ZA',
+  'H3WN-8CPE-1XGD-R7TV',
+  'P9QB-4MZK-7EJS-2HFC',
+  'V6RA-3TDY-9NWM-K1PX',
+  'Z2CE-5HKQ-8BVR-J4TN',
+  'B7XM-1PWF-3GQZ-E9KD',
+  'N4JT-6VCR-2AHY-W8QM',
+  'S1KD-9ZEP-5RXB-C3VG',
+  'G5YW-7NQT-4MFJ-A2HR',
+] as const;
+
+export interface MockTwoFactor {
+  secret: string;
+  confirmedAt?: Timestamp;
+  /** Unused recovery codes, normalised (upper case, no dashes). */
+  codes: Set<string>;
+}
+
 export interface MemberRec {
   workspaceId: string;
   userId: string;
@@ -389,6 +416,8 @@ export interface MemberRec {
   nickname: string;
   /** Member badge (docs/09 #82): an id of `MockState.badges`; unset = none. */
   badgeId?: string;
+  /** Department (ADR-0174): an id of `MockState.departments`; unset = none. */
+  departmentId?: string;
   /** Internal telephone number (ADR-0117, WorkspaceMember.extension); kept by mock-pbx routes. */
   extension?: string;
   joinedAt: Timestamp;
@@ -451,6 +480,12 @@ export interface MockState {
   sessions: Map<string, Session[]>;
   /** Revoked (logged out) sessions: their tokens are rejected until the next login. */
   revokedSessions: Set<string>;
+  /** ADR-0178: userId → the account's two-factor factor (a setup in progress has no confirmedAt). */
+  twoFactor: Map<string, MockTwoFactor>;
+  /** ADR-0178: sessions that presented the second factor (sessions.second_factor_at). */
+  secondFactorSessions: Set<string>;
+  /** ADR-0178 §5: sign-in challenges → { userId, wrong codes so far }. */
+  twoFactorChallenges: Map<string, { userId: string; fails: number }>;
   /** Private notes (docs/09 #20): authorId → subjectId → note; only the author reads them. */
   notes: Map<string, Map<string, { text: string; updatedAt: Timestamp }>>;
   /** Product superadmins (SUPERADMIN_EMAILS, ADR-0024): user ids; `me.isSuperadmin`, /api/admin/*. */
@@ -474,6 +509,8 @@ export interface MockState {
   roles: Map<string, Role[]>;
   /** Member badges (docs/09 #82) by id, in creation order; empty until MockServer.addBadge(). */
   badges: Map<string, Badge>;
+  /** Departments (ADR-0174) by id. */
+  departments: Map<string, Department>;
   /** Camera backgrounds of workspaces (ADR-0035 addendum) by id, in creation order; empty until MockServer.addBackground(). */
   backgrounds: Map<string, WorkspaceBackground>;
   /** Soundboard of workspaces (ADR-0036) by id; empty until MockServer.addSound(). */
@@ -871,6 +908,9 @@ export function buildState(scenario: Scenario): MockState {
     files: new Map(),
     sessions: new Map(),
     revokedSessions: new Set(),
+    twoFactor: new Map(),
+    secondFactorSessions: new Set(),
+    twoFactorChallenges: new Map(),
     notes: new Map(),
     superadmins: new Set(),
     planMeta: new Map(),
@@ -881,6 +921,7 @@ export function buildState(scenario: Scenario): MockState {
     formerMembers: new Map(),
     roles: new Map(),
     badges: new Map(),
+    departments: new Map(),
     backgrounds: new Map(),
     sounds: new Map(),
     emailCodes: new Map(),
@@ -903,7 +944,7 @@ export function buildState(scenario: Scenario): MockState {
     blockedUsers: new Map(),
     reports: new Map(),
     dismissedMentions: new Map(),
-    next: { user: 0x100, workspace: 0x100, room: 0x100, message: 0x1000, file: 0x100, invite: 0x100, session: 0x100, category: 0x100, role: 0x100, sticker: 0x100, stickerPack: 0x100, badge: 0x100, background: 0x100, sound: 0x100, event: 0x100 },
+    next: { user: 0x100, workspace: 0x100, room: 0x100, message: 0x1000, file: 0x100, invite: 0x100, session: 0x100, category: 0x100, role: 0x100, sticker: 0x100, stickerPack: 0x100, badge: 0x100, background: 0x100, sound: 0x100, event: 0x100, dept: 0x100 },
     clock: 0,
   };
   if (scenario === 'marketing') return buildMarketingState(s);

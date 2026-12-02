@@ -4,7 +4,7 @@ import { taskAuthor } from '../../lib/boards/access';
 import { byPosition } from '../../lib/boards/position';
 import type { BoardsData } from '../../lib/boards/reducers';
 import type { BoardPrefs } from '../../stores/boardsUi';
-import { statusShown } from '../../lib/boards/completion';
+import { isRecentCompletion, statusShown, taskShown } from '../../lib/boards/completion';
 import type { Tri } from '../../lib/permissions';
 
 /**
@@ -106,24 +106,27 @@ export function columnsOf(b: Board | undefined, prefs: Pick<BoardPrefs, 'hidden'
 
 const EMPTY: readonly string[] = [];
 
-/** A status column after the filter (ids in board order). */
-export function visibleColumn(s: BoardsData, boardId: string, statusId: string, filter: FilterState, ctx: MatchCtx): readonly string[] {
+/** A status column after the filter (ids in board order); `noSubs`: «Показывать подзадачи» off. */
+export function visibleColumn(s: BoardsData, boardId: string, statusId: string, filter: FilterState, ctx: MatchCtx, noSubs = false): readonly string[] {
   const ids = s.columns[boardId]?.[statusId] ?? EMPTY;
-  if (filter.conds.length === 0) return ids;
+  if (filter.conds.length === 0 && !noSubs) return ids;
   return ids.filter((id) => {
     const t = s.tasks[id];
-    return !!t && matchTask(t, filter, ctx);
+    return !!t && !(noSubs && t.parentId) && matchTask(t, filter, ctx);
   });
 }
 
 /** Every visible task of the board (list view, keyboard navigation), status by status. */
 export function visibleTasks(s: BoardsData, b: Board, prefs: Pick<BoardPrefs, 'filter' | 'completion'>, ctx: MatchCtx): Task[] {
   const out: Task[] = [];
+  // «Завершённые за день / неделю / месяц»: the done statuses pass the status gate, the tasks the window.
+  const recent = isRecentCompletion(prefs.completion);
   for (const st of sortedStatuses(b)) {
     if (!statusShown(prefs.completion, st.type)) continue;
+    const window = recent && doneType(st.type);
     for (const id of s.columns[b.id]?.[st.id] ?? EMPTY) {
       const t = s.tasks[id];
-      if (t && matchTask(t, prefs.filter, ctx)) out.push(t);
+      if (t && (!window || taskShown(prefs.completion, t)) && matchTask(t, prefs.filter, ctx)) out.push(t);
     }
   }
   return out;

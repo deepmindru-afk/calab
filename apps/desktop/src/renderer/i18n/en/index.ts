@@ -15,6 +15,7 @@ import { enAnnot } from './annot';
 import { enPeople } from './people';
 import { enFormer } from './former';
 import { enAccount } from './account';
+import { enTwoFactor } from './twoFactor';
 import { enPrivacy } from './privacy';
 import { enModeration } from './moderation';
 import { enReport } from './report';
@@ -33,6 +34,7 @@ import { enBoards } from './boards';
 import { enBoards2 } from './boards2';
 import { enHistory } from './history';
 import { enMilestones } from './milestones';
+import { enProjects } from './projects';
 import { enTaskNotify } from './taskNotify';
 import { enAutomations } from './automations';
 import { enPlan } from './plan';
@@ -95,6 +97,7 @@ export const en: Dict = {
   ...enCustomPlan,
   ...enFormer,
   ...enAccount,
+  ...enTwoFactor,
   ...enPrivacy,
   ...enModeration,
   ...enReport,
@@ -116,6 +119,7 @@ export const en: Dict = {
   ...enBoards2,
   ...enHistory,
   ...enMilestones,
+  ...enProjects,
   ...enTaskNotify,
   ...enAutomations,
   'voice.pendingMember': 'Connecting…',
@@ -616,6 +620,9 @@ export const en: Dict = {
   'voice.panel': 'Voice connection',
   'voice.level': 'Mic level',
   'voice.devices': 'Devices',
+  'voice.quitCard': 'Quitting Calab',
+  'voice.quitConfirm': 'Ask before quitting during a call',
+  'voice.quitConfirmHint': 'When off, Calab leaves the room and quits without asking',
   'voice.processing': 'Audio processing',
   'voice.thresholdLabel': 'Activation threshold',
   'perm.title': 'Permissions',
@@ -775,6 +782,7 @@ export const en: Dict = {
   'main.quitInCallDetail': 'The call will end.',
   'main.quitConfirm': 'Quit',
   'main.quitCancel': 'Cancel',
+  'main.quitDontAsk': 'Don’t ask again',
   'main.trayHintTitle': 'Calab is still running in the tray',
   'main.trayHintBody': 'Your call continues. To quit, use the tray icon menu.',
   'main.menuAbout': 'About Calab',

@@ -138,6 +138,7 @@ import {
   ListMessagesResponseSchema,
   ListTaskNoticesResponseSchema,
   InboxDismissSchema,
+  InboxReadSchema,
   ListReactionUsersResponseSchema,
   MoveMemberRequestSchema,
   ListSessionsResponseSchema,
@@ -165,6 +166,13 @@ import {
   SetMemberRolesRequestSchema,
   SetMemberRolesResponseSchema,
   ListBadgesResponseSchema,
+  ListDepartmentsResponseSchema,
+  CreateDepartmentRequestSchema,
+  CreateDepartmentResponseSchema,
+  UpdateDepartmentRequestSchema,
+  UpdateDepartmentResponseSchema,
+  SetMemberDepartmentRequestSchema,
+  SetMemberDepartmentResponseSchema,
   ListAchievementsResponseSchema,
   ListMemberAchievementsResponseSchema,
   MemberAchievementSchema,
@@ -322,10 +330,12 @@ export const api = {
     mentions: (p: { limit?: number; before?: string; workspace_id?: string }, signal?: AbortSignal) =>
       call('GET', `/api/me/mentions${qs(p)}`, ListMessagesResponseSchema, undefined, signal),
     /** My task notices (ADR-0141), newest first, of tasks I see now (cursor `before`, limit ≤ 100). */
-    taskNotices: (p: { limit?: number; before?: string }, signal?: AbortSignal) =>
+    taskNotices: (p: { limit?: number; before?: string; unread?: 1 }, signal?: AbortSignal) =>
       call('GET', `/api/me/task-notices${qs(p)}`, ListTaskNoticesResponseSchema, undefined, signal),
     /** CBF-155: the ✕ on «Упоминания» cards (≤ 100 ids of each kind) → 204; INBOX_DISMISS to my sessions. */
     dismissInbox: (init: MessageInitShape<typeof InboxDismissSchema>) => callEmpty('POST', '/api/me/inbox/dismiss', body(InboxDismissSchema, init)),
+    /** ADR-0176: my unread tasks among `taskIds` (≤ 100), or all of them, become read → the ones that were unread; INBOX_READ to my sessions. */
+    readInbox: (init: MessageInitShape<typeof InboxReadSchema>) => call('POST', '/api/me/inbox/read', InboxReadSchema, body(InboxReadSchema, init)),
   },
   users: {
     /** My private note about a user (docs/09 #20); empty text = none. 404 = no shared workspace / DM. */
@@ -425,6 +435,24 @@ export const api = {
     /** "" clears → WORKSPACE_MEMBER_UPDATE. */
     setMember: (workspaceId: string, userId: string, badgeId: string) =>
       call('PUT', `/api/workspaces/${workspaceId}/members/${userId}/badge`, SetMemberBadgeResponseSchema, body(SetMemberBadgeRequestSchema, { badgeId })),
+  },
+  /**
+   * Departments (ADR-0174): the list for any member; create / rename / delete and assigning with
+   * MANAGE_MEMBERS (no role hierarchy; not guests, not bots). Changes → WORKSPACE_DEPARTMENTS_UPDATE
+   * (the whole list) / WORKSPACE_MEMBER_UPDATE.
+   */
+  departments: {
+    list: (workspaceId: string) => call('GET', `/api/workspaces/${workspaceId}/departments`, ListDepartmentsResponseSchema),
+    /** 201; 409 DEPARTMENT_EXISTS (the name, ignoring case) / DEPARTMENT_LIMIT (100); 422 = bad name. */
+    create: (workspaceId: string, name: string) =>
+      call('POST', `/api/workspaces/${workspaceId}/departments`, CreateDepartmentResponseSchema, body(CreateDepartmentRequestSchema, { name })),
+    rename: (workspaceId: string, departmentId: string, name: string) =>
+      call('PATCH', `/api/workspaces/${workspaceId}/departments/${departmentId}`, UpdateDepartmentResponseSchema, body(UpdateDepartmentRequestSchema, { name })),
+    /** 204: its members are left without one (WORKSPACE_MEMBER_UPDATE each, then the list). */
+    remove: (workspaceId: string, departmentId: string) => callEmpty('DELETE', `/api/workspaces/${workspaceId}/departments/${departmentId}`),
+    /** "" clears → WORKSPACE_MEMBER_UPDATE. */
+    setMember: (workspaceId: string, userId: string, departmentId: string) =>
+      call('PUT', `/api/workspaces/${workspaceId}/members/${userId}/department`, SetMemberDepartmentResponseSchema, body(SetMemberDepartmentRequestSchema, { departmentId })),
   },
   /**
    * Achievements (ADR-0061, amendment 1): the workspace catalog — read by any member (archived

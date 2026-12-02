@@ -691,7 +691,14 @@ SELECT (w.suspended_at IS NOT NULL)::boolean AS workspace_suspended,
     (o.user_id IS NOT NULL)::boolean AS directory_required,
     COALESCE(o.status = 'active', false)::boolean AS directory_active,
     COALESCE(d.disabled_at IS NULL AND d.last_success_at IS NOT NULL
-        AND d.last_success_at + make_interval(secs => d.max_staleness_seconds) > clock_timestamp(), false)::boolean AS directory_fresh
+        AND d.last_success_at + make_interval(secs => d.max_staleness_seconds) > clock_timestamp(), false)::boolean AS directory_fresh,
+    -- ADR-0178: a bot on behalf of a person in a workspace that requires two-factor authentication
+    -- needs the person's confirmed factor, unless the person is a guest there with nothing
+    -- beyond the guest set in its roles (identitypolicy.MachineTwoFactorSatisfied).
+    w.require_two_factor, COALESCE(m.role, '')::text AS owner_role,
+    COALESCE((SELECT bit_or(wr.permissions) FROM member_roles mr JOIN workspace_roles wr ON wr.id = mr.role_id
+        WHERE mr.workspace_id = w.id AND mr.user_id = u.id), 0)::bigint AS owner_role_permissions,
+    EXISTS(SELECT FROM user_two_factor t WHERE t.user_id = u.id AND t.confirmed_at IS NOT NULL)::boolean AS owner_two_factor
 FROM workspaces w JOIN users u ON u.id = $2
 LEFT JOIN workspace_members m ON m.workspace_id = w.id AND m.user_id = u.id
 LEFT JOIN workspace_identity_access x ON x.workspace_id = w.id AND x.user_id = u.id
@@ -708,14 +715,18 @@ type GetOnBehalfWorkspaceStateParams struct {
 }
 
 type GetOnBehalfWorkspaceStateRow struct {
-	WorkspaceSuspended bool
-	BotMember          bool
-	OwnerMember        bool
-	OwnerSuspended     bool
-	PolicyMode         string
-	DirectoryRequired  bool
-	DirectoryActive    bool
-	DirectoryFresh     bool
+	WorkspaceSuspended   bool
+	BotMember            bool
+	OwnerMember          bool
+	OwnerSuspended       bool
+	PolicyMode           string
+	DirectoryRequired    bool
+	DirectoryActive      bool
+	DirectoryFresh       bool
+	RequireTwoFactor     bool
+	OwnerRole            string
+	OwnerRolePermissions int64
+	OwnerTwoFactor       bool
 }
 
 // ADR-0106: one snapshot of a workspace for a request of bot_id on behalf of owner_id: the
@@ -733,6 +744,10 @@ func (q *Queries) GetOnBehalfWorkspaceState(ctx context.Context, arg GetOnBehalf
 		&i.DirectoryRequired,
 		&i.DirectoryActive,
 		&i.DirectoryFresh,
+		&i.RequireTwoFactor,
+		&i.OwnerRole,
+		&i.OwnerRolePermissions,
+		&i.OwnerTwoFactor,
 	)
 	return i, err
 }
