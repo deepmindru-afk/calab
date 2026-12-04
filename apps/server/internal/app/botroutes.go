@@ -58,6 +58,19 @@ var botRouteGroups = []botRouteGroup{
 		"PUT /api/workspaces/{id}/calendar-subscription",
 		"DELETE /api/workspaces/{id}/calendar-subscription",
 	}},
+	{access: botDeny, why: "favourite boards (CBF-242): a person's own star in the sidebar, no use to a bot", routes: []string{
+		"PUT /api/boards/{id}/favorite",
+		"DELETE /api/boards/{id}/favorite",
+	}},
+	{access: botDeny, why: "a person's own boards sidebar (ADR-0180): favourite order and folders, own placement of boards, hidden boards, no use to a bot", routes: []string{
+		"PUT /api/workspaces/{id}/boards/favorites",
+		"POST /api/workspaces/{id}/boards/favorite-folders",
+		"PATCH /api/workspaces/{id}/boards/favorite-folders/{fid}",
+		"DELETE /api/workspaces/{id}/boards/favorite-folders/{fid}",
+		"PUT /api/workspaces/{id}/boards/placements",
+		"PUT /api/boards/{id}/hidden",
+		"DELETE /api/boards/{id}/hidden",
+	}},
 	// ---------------------------------------------------------------- public
 	{access: botPublic, why: "outside the API or before authentication; /gateway takes IDENTIFY with the bot token", routes: []string{
 		"GET /healthz",

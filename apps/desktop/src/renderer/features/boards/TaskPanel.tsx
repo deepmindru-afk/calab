@@ -1,5 +1,5 @@
 import * as Dropdown from '../../components/radix/dropdown-menu';
-import { BoardFeature, MessageKind, Permission, TaskPriority, TaskRelationKind, WorkspaceRole, taskRoomPermissions, type FileMeta, type Room, type Task, BoardStatusType } from '@calaba/protocol';
+import { BoardFeature, MessageKind, Permission, TaskPriority, TaskRelationKind, WorkspaceRole, taskRoomPermissions, type Board, type FileMeta, type Room, type Task, BoardStatusType } from '@calaba/protocol';
 import {
   Archive,
   ArchiveRestore,
@@ -65,7 +65,8 @@ import { memberName, useFormerInfo, useMemberName, useWorkspaces } from '../../s
 import { BotConsentPrompt } from '../people/BotConsentPrompt';
 import { FormerChip } from '../people/MemberBits';
 import { Composer, toOutgoing } from '../chat/Composer';
-import { buildMetas, type RowMeta } from '../chat/grouping';
+import { buildMetas, dayKey, type RowMeta } from '../chat/grouping';
+import { orderComments, reverseMetas, type CommentOrder } from '../../lib/boards/commentOrder';
 import { MessageRow, SystemRow } from '../chat/MessageBubble';
 import { useFileDrop } from '../chat/useFileDrop';
 import { menuBox, menuItem, menuSeparator } from '../shell/menu';
@@ -960,7 +961,7 @@ function useTaskChoices(boardId: string, exclude: string, open: boolean): Choice
   useEffect(() => {
     if (open) void ensureBoardTasks(boardId);
   }, [open, boardId]);
-  // Roots only: a parent must itself be childless of a parent (one level, the server refuses the rest).
+  // Any live task of the board except the task itself and its descendants (a cycle); the server refuses the same.
   return useMemo(() => taskChoices(tasks, boardId, exclude, true), [tasks, boardId, exclude]);
 }
 
@@ -1163,9 +1164,25 @@ const ProgressRing = memo(function ProgressRing({ done, total }: { done: number;
  * glyph hides under it), the status / priority / assignee change right in the row, the rest of the
  * row opens the task. A leaf: one subtask re-render per its own update.
  */
-const SubtaskRow = memo(function SubtaskRow({ id, canEdit, showDone }: { id: string; canEdit: boolean; showDone: boolean }): ReactNode {
+const SubtaskRow = memo(function SubtaskRow({ id, canEdit, showDone, depth = 0, sort }: { id: string; canEdit: boolean; showDone: boolean; depth?: number; sort: SubtaskSort }): ReactNode {
   const x = useBoards((s) => s.tasks[id]);
   const status = useBoards((s) => (x ? s.boards[x.boardId]?.statuses.find((st) => st.id === x.statusId) : undefined));
+  const kids = useTaskDetails((s) => s.byTask[id]?.subtasks ?? null);
+  const [openKids, setOpenKids] = useState(false);
+  useEffect(() => {
+    // Unfolding fetches the row's own detail once; `loadTask` fills subtasks of the child.
+    if (openKids && !kids && x?.subtaskCount) void loadTask(id);
+  }, [openKids, kids, id, x?.subtaskCount]);
+  // Before any early return: the hook count must not depend on the task or the done filter.
+  const kidRows = useMemo(() => {
+    if (!x || !openKids || !kids?.length) return null;
+    const rows = kids.map((k) => useBoards.getState().tasks[k]);
+    const boards: Record<string, Board | undefined> = {};
+    for (const r of rows) if (r && !(r.boardId in boards)) boards[r.boardId] = useBoards.getState().boards[r.boardId];
+    return sortSubtasks(rows, boards, sort).map((k) => <SubtaskRow key={k} id={k} canEdit={canEdit} showDone={showDone} depth={depth + 1} sort={sort} />);
+    // `kids` and the tasks it names are read through getState() at render time.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [x, openKids, kids, sort, canEdit, showDone, depth]);
   if (!x) return null;
   const done = doneType(status?.type);
   if (!showDone && done) return null;
@@ -1173,7 +1190,22 @@ const SubtaskRow = memo(function SubtaskRow({ id, canEdit, showDone }: { id: str
   const to = checkboxStatus(useBoards.getState().boards[x.boardId]?.statuses ?? [], done);
   const open = (): void => useBoardsUi.getState().openTask(id);
   return (
-    <div className="group/sub flex h-8 items-center gap-2 rounded-[var(--radius-row)] pl-2 pr-1 hover:bg-hover" data-testid="subtask-row">
+    <>
+    <div className="group/sub flex h-8 items-center gap-2 rounded-[var(--radius-row)] pr-1 hover:bg-hover" style={{ paddingLeft: 8 + depth * 14 }} data-testid="subtask-row">
+      {x.subtaskCount ? (
+        <button
+          type="button"
+          aria-expanded={openKids}
+          aria-label={t('boards.subtasks')}
+          onClick={() => setOpenKids(!openKids)}
+          className="grid size-4 shrink-0 place-items-center text-faint hover:text-fg"
+          data-testid="subtask-kids-toggle"
+        >
+          <ChevronRight className={cx('size-3.5 transition-transform duration-[var(--motion-fast)]', openKids && 'rotate-90')} aria-hidden />
+        </button>
+      ) : (
+        <span className="w-4 shrink-0" aria-hidden />
+      )}
       <span className="relative grid size-4 shrink-0 place-items-center">
         {(!done || !to) && (canEdit || !done) ? (
           <StatusMenu boardId={x.boardId} value={x.statusId} onPick={(s) => void pickStatus(id, s, false)}>
@@ -1233,7 +1265,15 @@ const SubtaskRow = memo(function SubtaskRow({ id, canEdit, showDone }: { id: str
           {x.assignees.length === 0 ? <UserRound className="size-3.5" aria-hidden /> : x.assignees[0] ? <MemberAvatar workspaceId={x.workspaceId} userId={x.assignees[0].userId} size={16} /> : null}
         </button>
       </AssigneeMenu>
+      {x.subtaskCount ? (
+        <span className="flex shrink-0 items-center gap-1 pl-0.5" aria-label={t('boards.sub.progress', { done: x.subtaskDone, total: x.subtaskCount })} data-testid="subtask-kids-progress">
+          <ProgressRing done={x.subtaskDone} total={x.subtaskCount} />
+          <span className="text-caption tabular-nums text-faint">{x.subtaskDone}/{x.subtaskCount}</span>
+        </span>
+      ) : null}
     </div>
+    {kidRows}
+    </>
   );
 });
 
@@ -1274,7 +1314,7 @@ export function Subtasks({ task, ids, canCreate, canEdit }: { task: Task; ids: s
     });
   };
   if (task.parentId && ids.length === 0) return null;
-  const canAdd = canCreate && !task.parentId;
+  const canAdd = canCreate;
   return (
     <section className="flex flex-col gap-0.5" aria-label={t('boards.subtasks')} data-testid="task-subtasks">
       <div className="-ml-1 flex items-center gap-1 pb-0.5">
@@ -1336,7 +1376,7 @@ export function Subtasks({ task, ids, canCreate, canEdit }: { task: Task; ids: s
       {collapsed ? null : (
         <>
           {sorted.map((id) => (
-            <SubtaskRow key={id} id={id} canEdit={canEdit} showDone={showDone} />
+            <SubtaskRow key={id} id={id} canEdit={canEdit} showDone={showDone} sort={sort} />
           ))}
           {adding ? (
             <input
@@ -1477,6 +1517,7 @@ export function Activity({ task, room, toEnd, commentsOff, aside }: { task: Task
     window.addEventListener('focus', mark);
     return () => window.removeEventListener('focus', mark);
   }, [lastSent, room.id]);
+  const section = useRef<HTMLElement>(null);
   // A new comment of mine: «Комментарии» and the panel scrolled to it.
   const mine = useMessages((s) => {
     const last = s.rooms[room.id]?.items.at(-1);
@@ -1485,10 +1526,21 @@ export function Activity({ task, room, toEnd, commentsOff, aside }: { task: Task
   useEffect(() => {
     if (!mine) return;
     if (useBoardsUi.getState().activityTab !== 'comments') useBoardsUi.getState().setActivityTab('comments');
-    requestAnimationFrame(toEnd);
+    // Oldest first the new comment is at the end of the panel; newest first, at the top of the feed (CBF-234).
+    requestAnimationFrame(() => {
+      if (useBoardsUi.getState().commentOrder !== 'newest') {
+        toEnd();
+        return;
+      }
+      section.current?.querySelector<HTMLElement>('[data-testid="activity-feed"] [data-message-id]')?.scrollIntoView({ block: 'nearest' });
+    });
   }, [mine, toEnd]);
   const tab = useBoardsUi((s) => s.activityTab);
-  const section = useRef<HTMLElement>(null);
+  const order = useBoardsUi((s) => s.commentOrder);
+  const orders = useMemo((): Array<{ value: CommentOrder; label: string }> => [
+    { value: 'oldest', label: t('boards.hist.orderOldest') },
+    { value: 'newest', label: t('boards.hist.orderNewest') },
+  ], []);
   // Seen (ADR-0140): the newest comment is actually on screen (at least half of it, or 120 px of
   // a tall one) with the window focused — the others' ✓✓ and «Прочитали». Opening the panel
   // alone only marks read (above), as before.
@@ -1553,8 +1605,13 @@ export function Activity({ task, room, toEnd, commentsOff, aside }: { task: Task
           {aside}
         </div>
       ) : null}
-      <div className="flex items-center px-5 pb-2">
+      <div className="flex items-center gap-2 px-5 pb-2">
         <ChoiceSwitch value={tab} options={tabs} onChange={useBoardsUi.getState().setActivityTab} label={t('boards.hist.label')} phone="segmented" testId="activity-tabs" />
+        {tab === 'comments' ? (
+          <span className="ml-auto">
+            <ChoiceSwitch value={order} options={orders} onChange={useBoardsUi.getState().setCommentOrder} label={t('boards.hist.orderLabel')} phone="picker" compact testId="comment-order" />
+          </span>
+        ) : null}
       </div>
       {tab === 'comments' ? (
         <TaskComments task={task} roomId={room.id} commentsOff={commentsOff} />
@@ -1572,23 +1629,34 @@ function TaskComments({ task, roomId, commentsOff }: { task: Task; roomId: strin
   const perms = useTaskPerms(task);
   const roomPerms = useMemo(() => taskRoomPermissions(perms, !!task.archivedAt, commentsOff), [perms, task.archivedAt, commentsOff]);
   const [cache] = useState(() => new Map<string, RowMeta>());
-  const metas = useMemo(() => buildMetas(state.items, '', me, cache), [state.items, me, cache]);
+  const order = useBoardsUi((s) => s.commentOrder);
+  const [flipCache] = useState(() => new Map<string, RowMeta>());
+  // Grouping and date pills are built chronologically, then flipped for the newest-first view.
+  const metas = useMemo(() => {
+    const m = buildMetas(state.items, '', me, cache);
+    if (order !== 'newest') return m;
+    const items = state.items;
+    return reverseMetas(m, (i) => { const c = items[i]; return c ? dayKey(c) : ''; }, (i) => items[i]?.key ?? '', flipCache);
+  }, [state.items, me, cache, order, flipCache]);
+  const items = useMemo(() => orderComments(state.items, order), [state.items, order]);
   const highlight = useChatView((s) => s.highlight);
+  // Older comments load at the far end of the list: above oldest-first, below newest-first.
+  const older = state.hasMoreBefore ? (
+    <button type="button" onClick={() => void loadOlder(roomId)} className={cx('mx-5 h-7 self-start rounded-full px-2.5 text-caption text-accent-text hover:bg-hover', order === 'newest' ? 'mt-2' : 'mb-2')} data-testid="activity-older">
+      {state.loading ? <Spinner className="size-3.5" /> : t('boards.olderComments')}
+    </button>
+  ) : null;
   return (
     <>
-      {state.hasMoreBefore ? (
-        <button type="button" onClick={() => void loadOlder(roomId)} className="mx-5 mb-2 h-7 self-start rounded-full px-2.5 text-caption text-accent-text hover:bg-hover" data-testid="activity-older">
-          {state.loading ? <Spinner className="size-3.5" /> : t('boards.olderComments')}
-        </button>
-      ) : null}
-      <div className="flex flex-col" data-testid="activity-feed">
-        {state.items.map((c, i) => {
+      {order === 'newest' ? null : older}
+      <div className="flex flex-col" data-testid="activity-feed" data-order={order}>
+        {items.map((c, i) => {
           const meta = metas[i];
           if (!meta) return null;
           return c.msg.kind === MessageKind.SYSTEM ? (
             <SystemRow key={c.key} c={c} meta={meta} workspaceId={task.workspaceId} perms={roomPerms} highlighted={highlight === c.key} />
           ) : (
-            <MessageRow key={c.key} c={c} meta={meta} own={c.msg.authorId === me} workspaceId={task.workspaceId} roomId={roomId} perms={roomPerms} highlighted={highlight === c.key} />
+            <MessageRow key={c.key} c={c} meta={meta} own={c.msg.authorId === me} workspaceId={task.workspaceId} roomId={roomId} perms={roomPerms} highlighted={highlight === c.key} noPreview />
           );
         })}
         {state.items.length === 0 && !state.loading ? (
@@ -1597,6 +1665,7 @@ function TaskComments({ task, roomId, commentsOff }: { task: Task; roomId: strin
           </p>
         ) : null}
       </div>
+      {order === 'newest' ? older : null}
     </>
   );
 }

@@ -1375,6 +1375,99 @@ test('m-boards-tab', async ({ page }) => {
   await expect(page.getByTestId('phone-boards')).toBeVisible();
   await expect(page.getByTestId('boards-list')).toBeVisible();
   await checkpoint(page, 'm-boards-tab');
+  // CBF-242: the always-visible ⋯ is a square with an even inset: right = top = bottom (6 px) inside its row.
+  const evenInset = async (name: string, r: Locator): Promise<void> => {
+    const rb = await r.boundingBox();
+    const bb = await r.locator('[data-row-menu][aria-haspopup]').boundingBox();
+    if (!rb || !bb) throw new Error('evenInset: nothing to measure');
+    const top = bb.y - rb.y;
+    const bottom = rb.y + rb.height - bb.y - bb.height;
+    const right = rb.x + rb.width - bb.x - bb.width;
+    console.log(`inset ${name}: top ${top} bottom ${bottom} right ${right}`);
+    expect(Math.abs(right - top), `${name} right vs top`).toBeLessThanOrEqual(1);
+    expect(Math.abs(right - bottom), `${name} right vs bottom`).toBeLessThanOrEqual(1);
+  };
+  await evenInset('phone board row', page.getByTestId('boards-list').getByTestId('board-row').first());
+  // ADR-0180: stars from the row's ⋯ menu build «Избранное»; «Выше / Ниже» reorder it (no drag on
+  // a phone); «Без категории» collapses; «Скрыть из списка» moves a board to «Скрытые» (collapsed
+  // at first); a category's ⋯ for everyone.
+  const list = page.getByTestId('boards-list');
+  const star = async (name: string): Promise<void> => {
+    await list.getByTestId('board-row').filter({ hasText: name }).locator('[data-row-menu][aria-haspopup]').tap();
+    await page.getByTestId('board-fav-sub').tap();
+    await page.getByTestId('board-fav-root').tap();
+  };
+  await star('Разработка');
+  await star('Маркетинг');
+  const favRows = list.getByTestId('board-fav-row');
+  await expect(favRows).toHaveCount(2);
+  await favRows.nth(1).locator('[data-row-menu][aria-haspopup]').tap();
+  await page.getByTestId('board-fav-up').tap();
+  await expect(favRows.first()).toContainText('Маркетинг');
+  await checkpoint(page, 'm-boards-fav');
+  await evenInset('phone favourite row', favRows.first());
+  await list.getByTestId('boards-all-toggle').tap();
+  await expect(list.getByTestId('boards-all-section')).toHaveAttribute('data-collapsed', 'true');
+  await checkpoint(page, 'm-boards-collapsed');
+  await list.getByTestId('boards-all-toggle').tap();
+  await list.getByTestId('board-row').filter({ hasText: 'Маркетинг' }).locator('[data-row-menu][aria-haspopup]').tap();
+  await page.getByTestId('board-hide').tap();
+  await expect(list.getByTestId('boards-hidden-section')).toHaveAttribute('data-collapsed', 'true');
+  await list.getByTestId('boards-hidden-toggle').tap();
+  await expect(list.getByTestId('board-hidden-row')).toContainText('Маркетинг');
+  await checkpoint(page, 'm-boards-hidden');
+  await list.getByTestId('board-hidden-row').locator('[data-row-menu][aria-haspopup]').tap();
+  await page.getByTestId('board-unhide').tap();
+  await expect(list.getByTestId('boards-hidden-section')).toHaveCount(0);
+  await list.getByTestId('board-category').first().getByTestId('board-category-more').tap();
+  await expect(page.getByTestId('board-category-menu')).toBeVisible();
+  await checkpoint(page, 'm-boards-cat-menu');
+  await page.keyboard.press('Escape');
+  // ADR-0180: no right click on a phone — a long press opens the same menu as ⋯: a board row, a group header.
+  await longPress(list.getByTestId('board-row').filter({ hasText: 'Разработка' }));
+  await expect(page.getByTestId('board-menu')).toBeVisible();
+  await expect(page.getByTestId('board-menu').getByTestId('board-hide')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(page.getByTestId('board-menu')).toHaveCount(0);
+  await longPress(list.getByTestId('board-category').first());
+  await expect(page.getByTestId('board-category-menu')).toBeVisible();
+  await page.keyboard.press('Escape');
+  await longPress(list.getByTestId('boards-all-section'));
+  await expect(page.getByTestId('boards-all-section-menu')).toBeVisible();
+  await page.keyboard.press('Escape');
+  // ADR-0180: a folder of my own from a starred board's «В папку › Новая папка…» (the phone has no drag).
+  await favRows.first().locator('[data-row-menu][aria-haspopup]').tap();
+  await page.getByTestId('board-fav-sub').tap();
+  await page.getByTestId('board-fav-new-folder').tap();
+  const folderName = list.getByTestId('board-folder-new-name');
+  await folderName.fill('Мои проекты');
+  await folderName.press('Enter');
+  await expect(list.getByTestId('board-folder')).toContainText('Мои проекты');
+  await expect(list.locator('[data-fav-row]:not([data-folder=""])')).toHaveCount(1);
+  await page.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await checkpoint(page, 'm-boards-folders');
+  // «Без категории» → «Показывать › Не показывать»: the group (header and rows) moves into «Ещё».
+  await list.getByTestId('boards-all-section-more').tap();
+  await page.getByTestId('boards-all-section-menu').getByText('Показывать').tap();
+  await page.getByText('Не показывать').tap();
+  await expect(list.getByTestId('boards-all-section')).toHaveCount(0);
+  await expect(list.getByTestId('board-row').filter({ hasText: 'Разработка' })).toHaveCount(0);
+  await expect(list.getByTestId('board-category')).toHaveCount(1);
+  await page.getByTestId('boards-more').tap();
+  await expect(page.getByTestId('boards-more-popover')).toBeVisible();
+  await checkpoint(page, 'm-boards-overflow');
+  await page.getByTestId('boards-more-item').filter({ hasText: 'Без категории' }).tap();
+  await expect(list.getByTestId('boards-all-section')).toHaveCount(1);
+  // Clean up: the folder goes (its board stays starred), then the stars.
+  await list.getByTestId('board-folder').getByTestId('board-folder-more').tap();
+  await page.getByTestId('board-folder-menu').getByText('Удалить папку').tap();
+  await page.getByRole('button', { name: 'Удалить' }).tap();
+  await expect(list.getByTestId('board-folder')).toHaveCount(0);
+  while ((await favRows.count()) > 0) {
+    await favRows.first().locator('[data-row-menu][aria-haspopup]').tap();
+    await page.getByTestId('board-fav-item').tap();
+  }
+  await expect(list.getByTestId('boards-fav-section')).toHaveCount(0);
   // ADR-0175: ⋯ → «Проекты» on a phone (a centred card), seeded here and removed after (one worker).
   const dev = [...mock.boards.boards.values()].find((r) => r.board.name === 'Разработка');
   if (!dev) throw new Error('no dev board');
@@ -1614,7 +1707,7 @@ test('m-boards-list', async ({ page }) => {
   // Board task #101: the task screen's «Релиз» — one per environment, a tap opens the pipeline.
   await page.keyboard.press('Escape');
   await expect(page.getByTestId('task-context-menu')).toHaveCount(0);
-  await page.getByTestId('list-row').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
+  await page.locator('[data-testid=list-row]:not([data-context])').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
   const panel = page.getByTestId('task-panel');
   await expect(panel.getByTestId('prop-release')).toHaveText(['stage · 1288', 'prod · 4929cf3']);
   await panel.getByTestId('prop-release').last().evaluate((el) => el.scrollIntoView({ block: 'center' }));
@@ -1640,7 +1733,7 @@ test('m-boards-bot-consent', async ({ page }) => {
   await signedIn(page);
   await tab(page, 'boards');
   await page.getByTestId('phone-boards').getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
-  await page.getByTestId('list-row').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
+  await page.locator('[data-testid=list-row]:not([data-context])').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
   const block = page.getByTestId('task-panel').getByTestId('bot-consent-prompt');
   await block.evaluate((el) => el.scrollIntoView({ block: 'center' }));
   await expect(block).toBeVisible();
@@ -1713,9 +1806,17 @@ test('m-boards-task', async ({ page }) => {
   await expect(feed.getByRole('separator').filter({ hasText: '2024' })).toHaveCount(1);
   await feed.getByText('Ок, принято').scrollIntoViewIfNeeded();
   await checkpoint(page, 'm-boards-task-days', { axe: false }) // pre-existing axe debt, 09-ui-backlog 02.12;
+  // CBF-234: the order pill next to the tabs → «Сначала новые»: the newest comment on top.
+  await page.getByTestId('comment-order').tap();
+  await page.getByTestId('comment-order-newest').tap();
+  await expect(feed).toHaveAttribute('data-order', 'newest');
+  await page.getByTestId('task-activity').evaluate((el) => el.scrollIntoView({ block: 'start' }));
+  await checkpoint(page, 'm-boards-task-comments-newest-first', { axe: false });
+  await page.getByTestId('comment-order').tap();
+  await page.getByTestId('comment-order-oldest').tap(); // the default again for the screens below
   await page.getByTestId('task-panel').getByTestId('phone-back').tap();
   // The title, not the row's centre (that is the due date cell, which opens its menu).
-  await page.getByTestId('list-row').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
+  await page.locator('[data-testid=list-row]:not([data-context])').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
   const panel = page.getByTestId('task-panel');
   await expect(panel.getByTestId('assignee-row')).toHaveCount(2);
   await checkpoint(page, 'm-boards-task', { axe: false }) // pre-existing axe debt, 09-ui-backlog 02.12;
@@ -1813,7 +1914,7 @@ test('m-boards-task-history', async ({ page }) => {
   await tab(page, 'boards');
   const nav = page.getByTestId('phone-boards');
   await nav.getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
-  await page.getByTestId('list-row').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap(); // the title: the row's centre is the due date
+  await page.locator('[data-testid=list-row]:not([data-context])').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap(); // the title: the row's centre is the due date
   const section = page.getByTestId('task-panel').getByTestId('task-activity');
   await section.getByRole('radio', { name: 'История' }).tap();
   const rows = section.getByTestId('history-row');
@@ -1826,7 +1927,7 @@ test('m-boards-task-history', async ({ page }) => {
   seedViaMcp(mock);
   await page.getByTestId('task-panel').getByTestId('phone-back').tap();
   await expect(page.getByTestId('task-panel')).toHaveCount(0);
-  await page.getByTestId('list-row').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
+  await page.locator('[data-testid=list-row]:not([data-context])').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
   await section.getByRole('radio', { name: 'История' }).tap();
   await expect(section.locator('[data-via-mcp]')).toHaveCount(2);
   await section.evaluate((el) => el.scrollIntoView({ block: 'start' }));
@@ -1846,7 +1947,7 @@ test('m-boards-task-comments-rich', async ({ page }) => {
   await tab(page, 'boards');
   const nav = page.getByTestId('phone-boards');
   await nav.getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
-  await page.getByTestId('list-row').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
+  await page.locator('[data-testid=list-row]:not([data-context])').filter({ hasText: 'CAL-3' }).getByText('Эхо в звонке').tap();
   const panel = page.getByTestId('task-panel');
   await expect(panel.locator('table')).toHaveCount(2);
   const wide = panel.locator('.tableWrapper').last();

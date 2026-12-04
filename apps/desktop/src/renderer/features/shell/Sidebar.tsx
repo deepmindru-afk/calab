@@ -91,6 +91,7 @@ import { errorText } from '../../lib/api/errors';
 import { VoiceInviteRow, VoiceStatusLine, useStatusLine } from './VoiceRoomRows';
 import { MusicianIcon, SelfVoiceStateIcons, VoiceStateIcons } from '../voice/VoiceStateIcons';
 import { isMobileNow, useMobile } from '../../lib/mobile';
+import { useKeepScroll } from '../../lib/keepScroll';
 import { useChatDrop } from '../chat/useChatDrop';
 import { applyChatDrop } from '../notes/dropActions';
 import type { DropAction, DropTarget } from '../../lib/messageDrag';
@@ -172,7 +173,7 @@ export function Sidebar({ workspaceId }: { workspaceId: string }): ReactNode {
   const me = useSession((s) => s.me?.user?.id ?? '');
   const open = useUi((s) => s.openDialog);
   const mobile = useMobile();
-  const listRef = useRef<HTMLDivElement>(null);
+  const { ref: listRef, attach: attachList } = useKeepScroll<HTMLDivElement>(`rooms:${workspaceId}`);
   const [catDialog, setCatDialog] = useState(false);
   const myRoles = useMemberRoles(workspaceId, me);
   // The mini calendar under the header (ADR-0038 §7) while the «Календарь» tab is on (docs/09 #140);
@@ -212,7 +213,7 @@ export function Sidebar({ workspaceId }: { workspaceId: string }): ReactNode {
         <SidebarMenu workspaceId={workspaceId} onCreateCategory={() => setCatDialog(true)}>
           {/* The bottom island (AppShell) floats over the column's foot: the list ends above it. */}
           <div
-            ref={listRef}
+            ref={attachList}
             className="scrollbar-none relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden px-2 pt-1"
             style={{ paddingBottom: 'calc(var(--island-height, 0px) + 20px)' }}
             data-testid="room-list"
@@ -1212,8 +1213,8 @@ const JoinButton = memo(function JoinButton({ name, onJoin, always }: { name: st
 
 /**
  * Unread mentions on a room row. `edge`: the badge is the last thing at the row's right edge at rest,
- * so it takes the `COUNT_SLOT` flush with that edge (cancelling the trailing pr-2.5) and sits on the
- * section «+» axis like every sidebar counter (docs/08 «Бейджи и счётчики», CBF-170); the row actions
+ * so it takes the `COUNT_SLOT` flush with that edge (cancelling the trailing pr-2.5) and ends 12 px
+ * inside it like every sidebar counter (docs/08 «Бейджи и счётчики», CBF-170); the row actions
  * replace it on hover / keyboard focus. Without `edge` (a voice row with its call timer / N of M at
  * the edge) it stays a plain badge before them.
  */

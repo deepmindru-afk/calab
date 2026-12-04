@@ -6,6 +6,7 @@ import { EMPTY_FILTER, type FilterState } from '../lib/boards/filter';
 import type { TimelineGroup, Zoom } from '../lib/boards/timeline';
 import { EMPTY_MY_FILTER, isMySort, migrateMyFilter, migrateMyGroupBy, type MyFilter, type MyGroupBy, type MySort } from '../lib/boards/myTasks';
 import { isRecentSort, type RecentSort } from '../lib/boards/recentSort';
+import { isCommentOrder, type CommentOrder } from '../lib/boards/commentOrder';
 import { isCompletion, migrateCompletion, type Completion } from '../lib/boards/completion';
 import { migrateRowProps, type RowProp } from '../lib/boards/rowProps';
 import { SUBTASK_SORTS, type SubtaskSort } from '../lib/boards/subtaskRows';
@@ -54,6 +55,8 @@ export interface BoardPrefs {
    * parent under it; 'flat' — no nesting.
    */
   nesting?: Nesting;
+  /** «Скрывать пустые столбцы» (CBF-236): kanban columns without a task are not drawn (older stored prefs lack it: off). */
+  hideEmpty?: boolean;
 }
 
 export const DEFAULT_PREFS: BoardPrefs = {
@@ -138,8 +141,21 @@ interface BoardsUiState {
   /** Collapsed board categories (ADR-0058 §1: local to the client), persisted. */
   collapsedCats: Readonly<Record<string, true>>;
   toggleCategory: (categoryId: string) => void;
+  /**
+   * The boards sidebar's own groups (ADR-0180), local: `fav:<workspace>` («Избранное»), `all:<workspace>`
+   * (the boards without a category) and `folder:<id>` when collapsed — persisted; `hidden:<workspace>`
+   * («Скрытые») when open — never persisted, so it starts collapsed.
+   */
+  sidebarSections: Readonly<Record<string, true>>;
+  toggleSidebarSection: (key: string) => void;
+  /** «Изменить общий порядок» (ADR-0180): the workspace whose shared layout is being edited; not persisted. */
+  sharedEdit: string | null;
+  setSharedEdit: (workspaceId: string | null) => void;
   /** The task panel's «Комментарии | История» tab (ADR-0091), remembered. */
   activityTab: ActivityTab;
+  /** The task's comments: oldest first (default) or newest first (CBF-234); personal. */
+  commentOrder: CommentOrder;
+  setCommentOrder: (v: CommentOrder) => void;
   setActivityTab: (v: ActivityTab) => void;
   /** The task panel's «Наблюдатели» section expanded (collapsed by default), remembered. */
   watchersOpen: boolean;
@@ -151,6 +167,9 @@ interface BoardsUiState {
   setSubtasksSort: (v: SubtaskSort) => void;
   subtasksShowDone: boolean;
   setSubtasksShowDone: (v: boolean) => void;
+  /** The task panel's «Git» section: the commits group unfolded (folded by default), remembered. */
+  gitCommitsOpen: boolean;
+  toggleGitCommits: () => void;
   /** The open task's properties column width (TaskView), remembered; PROPS_MIN–PROPS_MAX. */
   propsWidth: number;
   setPropsWidth: (w: number) => void;
@@ -224,7 +243,19 @@ export const useBoardsUi = create<BoardsUiState>()(
           else collapsedCats[id] = true;
           return { collapsedCats };
         }),
+      sidebarSections: {},
+      toggleSidebarSection: (key) =>
+        set((s) => {
+          const sidebarSections = { ...s.sidebarSections };
+          if (sidebarSections[key]) delete sidebarSections[key];
+          else sidebarSections[key] = true;
+          return { sidebarSections };
+        }),
+      sharedEdit: null,
+      setSharedEdit: (sharedEdit) => set({ sharedEdit }),
       activityTab: 'comments',
+      commentOrder: 'oldest',
+      setCommentOrder: (commentOrder) => set({ commentOrder }),
       setActivityTab: (activityTab) => set({ activityTab }),
       watchersOpen: false,
       setWatchersOpen: (watchersOpen) => set({ watchersOpen }),
@@ -234,6 +265,8 @@ export const useBoardsUi = create<BoardsUiState>()(
       setSubtasksSort: (subtasksSort) => set({ subtasksSort }),
       subtasksShowDone: true,
       setSubtasksShowDone: (subtasksShowDone) => set({ subtasksShowDone }),
+      gitCommitsOpen: false,
+      toggleGitCommits: () => set((s) => ({ gitCommitsOpen: !s.gitCommitsOpen })),
       propsWidth: PROPS_DEFAULT,
       setPropsWidth: (w) => set({ propsWidth: clampPropsWidth(w) }),
       setActive: (active) => set(active ? { active } : { active, filterOpen: false, helpOpen: false, menu: null }),
@@ -267,7 +300,7 @@ export const useBoardsUi = create<BoardsUiState>()(
     {
       name: 'calaba-boards-ui',
       version: 1,
-      partialize: (s) => ({ boardOf: s.boardOf, prefs: s.prefs, myScope: s.myScope, myCompletion: s.myCompletion, mySort: s.mySort, recentSort: s.recentSort, myGroupBy: s.myGroupBy, myFilter: s.myFilter, lastBoard: s.lastBoard, activityTab: s.activityTab, collapsedCats: s.collapsedCats, watchersOpen: s.watchersOpen, subtasksCollapsed: s.subtasksCollapsed, subtasksSort: s.subtasksSort, subtasksShowDone: s.subtasksShowDone, propsWidth: s.propsWidth }),
+      partialize: (s) => ({ boardOf: s.boardOf, prefs: s.prefs, myScope: s.myScope, myCompletion: s.myCompletion, mySort: s.mySort, recentSort: s.recentSort, myGroupBy: s.myGroupBy, myFilter: s.myFilter, lastBoard: s.lastBoard, activityTab: s.activityTab, commentOrder: s.commentOrder, collapsedCats: s.collapsedCats, sidebarSections: closedHidden(s.sidebarSections), watchersOpen: s.watchersOpen, subtasksCollapsed: s.subtasksCollapsed, subtasksSort: s.subtasksSort, subtasksShowDone: s.subtasksShowDone, gitCommitsOpen: s.gitCommitsOpen, propsWidth: s.propsWidth }),
       // A stored value from an older / foreign build must not break the panel.
       merge: (stored, cur) => {
         // `panelWide` (the side panel's ⌘\, gone in 3.4.1) and the old `myGroup` toggle are dropped.
@@ -283,17 +316,26 @@ export const useBoardsUi = create<BoardsUiState>()(
           myGroupBy: migrateMyGroupBy(p.myGroupBy, myGroup),
           myFilter: migrateMyFilter(p.myFilter),
           activityTab: migrateActivityTab(p.activityTab),
+          commentOrder: isCommentOrder(p.commentOrder) ? p.commentOrder : 'oldest',
           collapsedCats: cats,
+          // CBF-242's «Избранные / Все» mode (`favOnly`, never released) is dropped.
+          sidebarSections: p.sidebarSections && typeof p.sidebarSections === 'object' ? closedHidden(p.sidebarSections) : cur.sidebarSections,
           watchersOpen: p.watchersOpen === true,
           subtasksCollapsed: p.subtasksCollapsed === true,
           subtasksSort: SUBTASK_SORTS.includes(p.subtasksSort as SubtaskSort) ? (p.subtasksSort as SubtaskSort) : 'manual',
           subtasksShowDone: p.subtasksShowDone !== false,
+          gitCommitsOpen: p.gitCommitsOpen === true,
           propsWidth: typeof p.propsWidth === 'number' && Number.isFinite(p.propsWidth) ? clampPropsWidth(p.propsWidth) : PROPS_DEFAULT,
         };
       },
     },
   ),
 );
+
+/** The sidebar sections without the open «Скрытые» groups (ADR-0180: they start collapsed); applied when storing and restoring. */
+export function closedHidden(sections: Readonly<Record<string, true>>): Record<string, true> {
+  return Object.fromEntries(Object.entries(sections).filter(([k]) => !k.startsWith('hidden:')));
+}
 
 /**
  * Stored board prefs of an older build: «Показывать завершённые» (showCompleted) becomes the
