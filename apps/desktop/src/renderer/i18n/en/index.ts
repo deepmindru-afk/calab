@@ -11,12 +11,15 @@ import { enMusic } from './music';
 import { enMedia } from './media';
 import { enMail } from './mail';
 import { enRecording } from './recording';
+import { enConversations } from './conversations';
 import { enAnnot } from './annot';
+import { enStreamQuality } from './streamQuality';
 import { enPeople } from './people';
 import { enFormer } from './former';
 import { enAccount } from './account';
 import { enTwoFactor } from './twoFactor';
 import { enPrivacy } from './privacy';
+import { enCrr } from './crr';
 import { enModeration } from './moderation';
 import { enReport } from './report';
 import { enPicker } from './picker';
@@ -99,11 +102,14 @@ export const en: Dict = {
   ...enAccount,
   ...enTwoFactor,
   ...enPrivacy,
+  ...enCrr,
   ...enModeration,
   ...enReport,
   ...enMail,
   ...enRecording,
+  ...enConversations,
   ...enAnnot,
+  ...enStreamQuality,
   ...enPicker,
   ...enRoles,
   ...enCalendar,

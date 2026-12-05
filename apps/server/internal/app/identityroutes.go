@@ -64,6 +64,8 @@ const (
 	// scopeDiskItem); ?file= is an attachment, checked like scopeFile reads (files.CanRead in the
 	// handler under this exact policy context).
 	scopeOffice
+	// scopeConversation: /api/conversations/{id} (ADR-0181), the conversation's workspace.
+	scopeConversation
 )
 
 // billingRecoveryRoutes: workspace routes besides scopeBilling the owner (and a BILLING_TOPUP /
@@ -252,6 +254,7 @@ var identityRoutes = map[string]identityScope{
 	"GET /api/t/{key}":                                                    scopeAggregate,
 	"GET /api/tasks/{id}":                                                 scopeTask,
 	"GET /api/tasks/{id}/activity":                                        scopeTask,
+	"GET /api/tasks/{id}/status-spans":                                    scopeTask,
 	"GET /api/tasks/{id}/mention-access":                                  scopeTask,
 	"GET /api/unfurl":                                                     scopeGlobal,
 	"GET /api/unfurl/image":                                               scopeGlobal,
@@ -403,6 +406,8 @@ var identityRoutes = map[string]identityScope{
 	"GET /api/internal/ivr-agent":                                         scopePublic,
 	"GET /api/internal/ivr-agent/files/{id}":                              scopePublic,
 	"GET /api/internal/sipreg-agent":                                      scopePublic,
+	"GET /api/internal/recorder-agent":                                    scopePublic, // ADR-0181: RECORDER_AGENT_TOKEN
+	"PUT /api/internal/recorder/phrases/{id}":                             scopePublic, // ADR-0181: RECORDER_AGENT_TOKEN
 	"POST /api/rtc/webhook":                                               scopePublic,
 	"POST /api/sticker-packs/{id}/stickers":                               scopePack,
 	"POST /api/tasks/{id}/approval":                                       scopeTask,
@@ -565,6 +570,11 @@ var identityRoutes = map[string]identityScope{
 	"GET /api/workspaces/{id}/disk/usage":              scopeWorkspace,
 	"GET /api/workspaces/{id}/disk/activity":           scopeWorkspace,
 	"GET /api/workspaces/{id}/audit":                   scopeWorkspace,
+	"GET /api/workspaces/{id}/recording-log":           scopeWorkspace,
+	"GET /api/rooms/{id}/conversations":                scopeRoom,
+	"GET /api/conversations/{id}":                      scopeConversation,
+	"GET /api/conversations/{id}/remarks/{rid}/audio":  scopeConversation,
+	"DELETE /api/conversations/{id}":                   scopeConversation,
 	"GET /api/workspaces/{id}/disk/settings":           scopeWorkspace,
 	"PUT /api/workspaces/{id}/disk/settings":           scopeWorkspace,
 	"GET /api/disk/items/{id}":                         scopeDiskItem,
@@ -661,6 +671,7 @@ var identityRoutes = map[string]identityScope{
 	"GET /api/canvas/items/{id}/link":    scopeCanvasItem,
 	"POST /api/canvas/items/{id}/link":   scopeCanvasItem,
 	"DELETE /api/canvas/items/{id}/link": scopeCanvasItem,
+	"POST /api/canvas/items/{id}/files":  scopeCanvasItem,
 	"GET /api/public/canvas/{code}":      scopePublic,
 	"GET /api/public/canvas/{code}/sync": scopePublic,
 	// Balance billing (ADR-0080 v5). The provider webhook is public like POST /api/rtc/webhook
@@ -990,6 +1001,8 @@ func identityTarget(r *http.Request, q *sqlc.Queries, sc identityScope) (uuid.UU
 		return row.WorkspaceID, err
 	case scopeCanvasComment:
 		return q.GetCanvasCommentWorkspace(ctx, id)
+	case scopeConversation:
+		return q.CrrConversationWorkspace(ctx, id)
 	case scopePack:
 		row, err := q.GetStickerPack(ctx, id)
 		if row.WorkspaceID != nil {
@@ -1122,6 +1135,8 @@ func IdentityRouteClass(pattern string) string {
 		return "canvas_comment"
 	case scopeOffice:
 		return "office"
+	case scopeConversation:
+		return "conversation"
 	default:
 		return "specialized"
 	}

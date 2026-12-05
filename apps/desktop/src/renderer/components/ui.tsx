@@ -217,6 +217,11 @@ type TipProps = {
   shortcut?: string | undefined;
   children: ReactNode;
   side?: 'top' | 'right' | 'bottom' | 'left';
+  /**
+   * Rich content (a list, a small table): the bubble is a column that stretches to its widest
+   * row with the card radius, instead of the one-line pill — the label then brings its own rows.
+   */
+  block?: boolean;
 };
 
 /** How a lazy Tip woke up: what to replay on the freshly mounted Radix trigger. */
@@ -276,7 +281,7 @@ export function Tip(props: TipProps): ReactNode {
   });
 }
 
-function LiveTip({ label, shortcut, children, side = 'top', wake }: TipProps & { wake: TipWake | null }): ReactNode {
+function LiveTip({ label, shortcut, children, side = 'top', block = false, wake }: TipProps & { wake: TipWake | null }): ReactNode {
   const trigger = useRef<HTMLButtonElement>(null);
   const content = useRef<HTMLDivElement>(null);
   // A workspace app is open: the pointer leaving the trigger usually lands on a native view (the
@@ -294,11 +299,16 @@ function LiveTip({ label, shortcut, children, side = 'top', wake }: TipProps & {
     if (!m) return;
     const r = el.getBoundingClientRect();
     if (m.x < r.left || m.x > r.right || m.y < r.top || m.y > r.bottom) return;
-    // Radix starts its open delay on pointermove: hand it the move that woke us.
-    el.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, composed: true, clientX: m.x, clientY: m.y, pointerId: m.pointerId, pointerType: m.pointerType, isPrimary: true }));
+    // Radix starts its open delay on pointermove: hand it the move that woke us. Next frame, not
+    // now: the waking move is still bubbling to the window, where the previous tooltip's listener
+    // clears its transit flag — replayed at once, Radix sees "pointer in transit" and drops it,
+    // and the tip then waits for the next real move (hover away and back) (CBF-252).
+    requestAnimationFrame(() => {
+      el.dispatchEvent(new PointerEvent('pointermove', { bubbles: true, composed: true, clientX: m.x, clientY: m.y, pointerId: m.pointerId, pointerType: m.pointerType, isPrimary: true }));
+    });
   }, []);
   return (
-    <TooltipP.Root delayDuration={400} disableHoverableContent={appOpen}>
+    <TooltipP.Root delayDuration={150} disableHoverableContent={appOpen}>
       <TooltipP.Trigger asChild ref={trigger}>
         {children}
       </TooltipP.Trigger>
@@ -309,7 +319,10 @@ function LiveTip({ label, shortcut, children, side = 'top', wake }: TipProps & {
           side={side}
           sideOffset={6}
           collisionPadding={8}
-          className="tip mat-popover anim-in z-[var(--z-tooltip)] flex max-w-72 items-center gap-2 rounded-[var(--radius-row)] px-2 py-1 text-caption text-fg"
+          className={cx(
+            'tip mat-popover anim-in z-[var(--z-tooltip)] flex max-w-72 items-center gap-2 rounded-[var(--radius-row)] px-2 py-1 text-caption text-fg',
+            block && 'flex-col items-stretch gap-0 rounded-[var(--radius-card)] px-1.5 py-1.5',
+          )}
         >
           {label}
           {shortcut ? (

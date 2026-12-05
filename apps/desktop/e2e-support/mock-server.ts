@@ -59,6 +59,7 @@ import {
   BoardViewResponseSchema,
   CreateBoardLabelRequestSchema,
   CreateBoardMilestoneRequestSchema,
+  ConvertTaskToProjectResponseSchema,
   CreateBoardProjectRequestSchema,
   ListBoardProjectsResponseSchema,
   UpdateBoardProjectRequestSchema,
@@ -86,6 +87,7 @@ import {
   SetTaskSubscriptionRequestSchema,
   SetTaskWatcherRequestSchema,
   TaskActivityPageSchema,
+  TaskStatusSpansResponseSchema,
   TaskFilterSchema,
   TaskApprovalRequestSchema,
   TaskResponseSchema,
@@ -234,6 +236,10 @@ import {
   AdminSetPlanResponseSchema,
   AdminWorkspaceSchema,
   Plan,
+  RecordingMode,
+  RecordingSetting,
+  RecordingPolicyLogEntrySchema,
+  ListRecordingPolicyLogResponseSchema,
   PlanLimitsSchema,
   PlanLogEntrySchema,
   RequestCameraRequestSchema,
@@ -519,6 +525,10 @@ import {
   UploadFileResponseSchema,
   SearchResponseSchema,
   SearchType,
+  ListConversationsResponseSchema,
+  GetConversationResponseSchema,
+  ConversationAccess,
+  ConversationSchema,
   VoiceInfoSchema,
   UserSchema,
   UserSettingsSchema,
@@ -656,6 +666,7 @@ import {
   type PbxMembers,
 } from './mock-pbx';
 import { advanceCall, listJournal, mayReadCall, missedCount, seedJournal, type JournalRow } from './mock-journal';
+import { conversationFixtures, readableRemarks, searchConversations, type MockConversation } from './mock-conversations';
 import { checkContact, exportCsv, importCsv, listContacts, makeContact, numberOwner } from './mock-contacts';
 import { asEnum } from '../src/renderer/lib/enums';
 import { normalizeContactNumber } from '../src/renderer/lib/phoneNumber';
@@ -964,6 +975,12 @@ export interface MockServer {
   /** The mock's «now» for date answers (GET …/birthdays): a visual test's page clock; null = real time. */
   setClock(nowMs: number | null): void;
   /**
+   * ADR-0181 stage 3c: continuous recording available in «Команда Calab» (crr_available) and the
+   * «Переговоры» of «Переговорка» around `nowMs` (mock-conversations.ts: one read in full, one going on,
+   * one heard in part, one seen as times only). Takes effect at the next READY.
+   */
+  seedConversations(nowMs: number): void;
+  /**
    * ADR-0044: a temporary voice room as POST …/rooms/temp by `createdBy` (default Анна) → ROOM_CREATE,
    * with its link (members-only unless `guests`); `expiresAtMs` absolute (a visual test's clock).
    */
@@ -1149,6 +1166,7 @@ export async function startMockServer(opts: MockServerOptions = {}): Promise<Moc
     setBirthday: (u, b, card) => impl.setBirthday(u, b, card),
     setBirthdayHidden: (u, hidden) => impl.setBirthdayHidden(u, hidden),
     setClock: (ms) => impl.setClock(ms),
+    seedConversations: (ms) => impl.seedConversations(ms),
     addTempRoom: (a) => impl.addTempRoom(a),
     expireTempRooms: (ms) => impl.expireTempRooms(ms),
     seedBots: () => impl.seedBots(),
@@ -1352,6 +1370,7 @@ export function slowWebpAnimation(src: Buffer, frameMs: number): Buffer {
 const MAX_REACTIONS_PER_USER = 3;
 const conflict = (what: string, field = ''): HttpError => new HttpError(409, ErrorCode.CONFLICT, what, field);
 const conflictReason = (reason: string, what: string): HttpError => new HttpError(409, ErrorCode.CONFLICT, what, '', { reason });
+const forbiddenReason = (reason: string, what: string): HttpError => new HttpError(403, ErrorCode.FORBIDDEN, what, '', { reason });
 /** A recovery code as the server compares it (ADR-0178: dashes and case ignored). */
 const normalRecovery = (code: string): string => code.toUpperCase().replace(/[^0-9A-Z]/g, '');
 
@@ -1705,6 +1724,8 @@ class MockImpl {
     this.gatewayDownUntil = 0;
     this.clockMs = null;
     this.archivedRooms.clear();
+    this.conversations = [];
+    this.crrWorkspaces.clear();
     for (const c of this.conns) c.ws.close(GatewayCloseCode.SESSION_TIMED_OUT, 'mock reset');
   }
 
@@ -2108,6 +2129,7 @@ class MockImpl {
       roles: this.rolesOfWs(wsId),
       badges: this.badgesOf(wsId),
       departments: this.departmentsOf(wsId),
+      crrAvailable: this.crrWorkspaces.has(wsId) && m?.role !== WorkspaceRole.GUEST,
       backgrounds: this.backgroundsOf(wsId),
       sounds: this.soundsOf(wsId),
       activeEvents: m ? this.activeEvents(wsId, userId) : [],
@@ -3338,6 +3360,83 @@ class MockImpl {
   // ------------------------------------------------ room visibility
 
   /** ROOM_UPDATE / ROOM_PERMISSIONS_UPDATE with visibility recomputation (docs/05, filtering). */
+  // ------------------------------------------------ continuous recording (ADR-0181 §6)
+
+  /** Room.recording_mode as the server computes it (crr.RoomMode; the GPTunneL pairing aside). */
+  private crrMode(r: Room): RecordingMode {
+    const ws = this.state.workspaces.get(r.workspaceId);
+    if (!ws || r.type !== RoomType.VOICE || !r.allowRecording) return RecordingMode.UNSPECIFIED;
+    if (r.expiresAt) return (r.meetingAutorecord ?? ws.meetingAutorecord) ? RecordingMode.MEETING_AUTO : RecordingMode.UNSPECIFIED;
+    const plan = !!ws.plan?.limits?.continuousRecording;
+    const on = r.continuousRecording ?? (!r.isPrivate && ws.crrDefaultNewRooms);
+    return ws.crrEnabled && plan && on ? RecordingMode.CONTINUOUS : RecordingMode.UNSPECIFIED;
+  }
+
+  /** Recomputes the modes of the workspace's rooms; ROOM_UPDATE for the changed ones (and `also`). */
+  private refreshCrr(wsId: string, also: readonly string[] = []): void {
+    for (const r of this.state.rooms.values()) {
+      if (r.workspaceId !== wsId) continue;
+      const mode = this.crrMode(r);
+      if (mode === r.recordingMode && !also.includes(r.id)) continue;
+      r.recordingMode = mode;
+      this.toWorkspace(wsId, { event: { case: 'roomUpdate', value: { room: r } } }, r.id);
+    }
+  }
+
+  /** A journal line (room_recording_policy_log), newest first. */
+  private crrJournal(wsId: string, actorId: string, kind: string, before: unknown, after: unknown, roomId = ''): void {
+    const list = this.state.crrLog.get(wsId) ?? [];
+    list.unshift(
+      create(RecordingPolicyLogEntrySchema, {
+        id: `crrlog-${String(list.length + 1).padStart(4, '0')}`,
+        roomId,
+        actorId,
+        kind,
+        before: JSON.stringify(before),
+        after: JSON.stringify(after),
+        at: timestampFromMs(this.calNow()),
+      }),
+    );
+    this.state.crrLog.set(wsId, list);
+  }
+
+  /** PATCH /api/workspaces/{id}: the recording fields (apps/server workspaces/recording.go). */
+  private applyCrrWorkspace(ws: Workspace, m: MemberRec, me: string, b: MessageShape<typeof UpdateWorkspaceRequestSchema>): void {
+    if (b.crrEnabled !== undefined && m.role !== WorkspaceRole.OWNER) throw forbiddenReason('OWNER_ONLY', 'only the workspace owner switches continuous recording');
+    if (b.crrDefaultNewRooms !== undefined || b.crrAudioKeepDays !== undefined || b.crrTextKeepDays !== undefined || b.meetingAutorecord !== undefined) this.requireWsBit(m, 'MANAGE_RECORDINGS');
+    const frozen: string[] = [];
+    if (b.crrEnabled && !ws.crrEnabled) {
+      if (!ws.plan?.limits?.continuousRecording) throw conflictReason('CRR_NOT_AVAILABLE', 'continuous recording is not available: the Business plan is required');
+      // Rooms that existed before the key keep recording off unless set (§6.2).
+      for (const r of this.state.rooms.values()) {
+        if (r.workspaceId === ws.id && r.type === RoomType.VOICE && !r.expiresAt && r.continuousRecording === undefined) {
+          r.continuousRecording = false;
+          frozen.push(r.id);
+        }
+      }
+    }
+    const audio = b.crrAudioKeepDays ?? ws.crrAudioKeepDays;
+    const text = b.crrTextKeepDays ?? ws.crrTextKeepDays;
+    if (audio < 1 || audio > 3650) throw invalid('crrAudioKeepDays', 'audio retention must be 1..3650 days');
+    if (text > 3650) throw invalid('crrTextKeepDays', 'text retention must be 0 (forever) or 1..3650 days');
+    if (text > 0 && audio > text) throw invalid('crrAudioKeepDays', 'audio cannot be kept longer than text');
+    const flag = (kind: string, next: boolean | undefined, was: boolean): void => {
+      if (next !== undefined && next !== was) this.crrJournal(ws.id, me, kind, { enabled: was }, { enabled: next });
+    };
+    flag('workspace_key', b.crrEnabled, ws.crrEnabled);
+    flag('default_new_rooms', b.crrDefaultNewRooms, ws.crrDefaultNewRooms);
+    flag('meeting_autorecord', b.meetingAutorecord, ws.meetingAutorecord);
+    if (audio !== ws.crrAudioKeepDays || text !== ws.crrTextKeepDays) {
+      this.crrJournal(ws.id, me, 'retention', { audio_days: ws.crrAudioKeepDays, text_days: ws.crrTextKeepDays || null }, { audio_days: audio, text_days: text || null });
+    }
+    if (b.crrEnabled !== undefined) ws.crrEnabled = b.crrEnabled;
+    if (b.crrDefaultNewRooms !== undefined) ws.crrDefaultNewRooms = b.crrDefaultNewRooms;
+    if (b.meetingAutorecord !== undefined) ws.meetingAutorecord = b.meetingAutorecord;
+    ws.crrAudioKeepDays = audio;
+    ws.crrTextKeepDays = text;
+    this.refreshCrr(ws.id, frozen);
+  }
+
   private emitRoomChange(before: Room, after: Room, original: EventInit): void {
     this.toWorkspace(after.workspaceId, (u) => {
       const was = this.canView(before, u);
@@ -3534,6 +3633,7 @@ class MockImpl {
 
     this.emailRoutes();
     this.recordingRoutes();
+    this.conversationRoutes();
     this.sipRoutes();
 
     // ---------------- version (public; the web compares its bundle, docs/09 #125)
@@ -3800,6 +3900,8 @@ class MockImpl {
         mediaDefaults: DEFAULT_MEDIA,
         storageQuotaBytes: 10n * 1024n * 1024n * 1024n,
         storageUsedBytes: 0n,
+        crrAudioKeepDays: 30,
+        crrTextKeepDays: 365,
       });
       s().workspaces.set(id, ws);
       s().members.push({ workspaceId: id, userId: me, role: WorkspaceRole.OWNER, nickname: '', joinedAt: at });
@@ -3821,9 +3923,14 @@ class MockImpl {
     });
 
     this.route('PATCH', '/api/workspaces/:id', (c) => {
-      const { ws, m } = this.workspaceFor(c.params[0] ?? '', this.uid(c));
-      this.requireAdmin(m);
+      const me = this.uid(c);
+      const { ws, m } = this.workspaceFor(c.params[0] ?? '', me);
       const b = parseBody(c, UpdateWorkspaceRequestSchema);
+      // ADR-0181 §6: the recording settings alone need no MANAGE_WORKSPACE (the server's recordingFields).
+      const rec = b.crrEnabled !== undefined || b.crrDefaultNewRooms !== undefined || b.crrAudioKeepDays !== undefined || b.crrTextKeepDays !== undefined || b.meetingAutorecord !== undefined;
+      const recOnly = rec && Object.keys(toJson(UpdateWorkspaceRequestSchema, b) as object).every((k) => /^(crr|meetingAutorecord)/.test(k));
+      if (!recOnly) this.requireAdmin(m);
+      if (rec) this.applyCrrWorkspace(ws, m, me, b);
       if (b.name !== undefined) {
         if (!b.name.trim()) throw invalid('name', 'name required');
         ws.name = b.name.trim();
@@ -3887,6 +3994,16 @@ class MockImpl {
       if (this.member(ws.id, me)) throw conflict('already a member');
       const m = this.joinWorkspace(ws.id, me);
       sendMsg(c.res, 200, JoinWorkspaceResponseSchema, { workspace: ws, member: this.memberOut(m) });
+    });
+
+    // ADR-0181 §6.6: the recording journal — the owner or VIEW_JOURNALS, never guests.
+    this.route('GET', '/api/workspaces/:id/recording-log', (c) => {
+      const { ws, m } = this.workspaceFor(c.params[0] ?? '', this.uid(c));
+      if (m.role !== WorkspaceRole.OWNER) this.requireWsBit(m, 'VIEW_JOURNALS');
+      const all = s().crrLog.get(ws.id) ?? [];
+      const before = new URL(c.req.url ?? '', 'http://x').searchParams.get('before') ?? '';
+      const from = before ? all.findIndex((e) => e.id === before) + 1 : 0;
+      sendMsg(c.res, 200, ListRecordingPolicyLogResponseSchema, { entries: all.slice(from, from + 50) });
     });
 
     this.route('GET', '/api/workspaces/:id/invites', (c) => {
@@ -4791,9 +4908,11 @@ class MockImpl {
     this.route('PATCH', '/api/rooms/:id', (c) => {
       const me = this.uid(c);
       const room = this.roomFor(c.params[0] ?? '', me);
-      // ADR-0044: a temporary room's creator too.
-      this.requireManage(room, me);
       const b = parseBody(c, UpdateRoomRequestSchema);
+      // ADR-0181 §6.3: continuous recording alone needs MANAGE_RECORDINGS, not MANAGE_ROOM.
+      const continuousOnly = b.continuousRecording !== RecordingSetting.UNSPECIFIED && Object.keys(toJson(UpdateRoomRequestSchema, b) as object).every((k) => k === 'continuousRecording');
+      // ADR-0044: a temporary room's creator too.
+      if (!continuousOnly) this.requireManage(room, me);
       const before = create(RoomSchema, room);
       if (b.expiresAt !== undefined) {
         if (!room.expiresAt) throw invalid('expiresAt', 'only temporary rooms expire');
@@ -4851,6 +4970,23 @@ class MockImpl {
         room.restricted = b.restricted;
       }
       if (b.guestApproval !== undefined) room.guestApproval = b.guestApproval; // ADR-0040
+      // ADR-0181: the room's continuous recording (permanent voice rooms, MANAGE_RECORDINGS) and
+      // meeting auto-recording (temporary voice rooms, whoever manages the room); journaled.
+      const crrValue = (v: RecordingSetting): boolean | undefined => (v === RecordingSetting.ON ? true : v === RecordingSetting.OFF ? false : undefined);
+      if (b.continuousRecording !== RecordingSetting.UNSPECIFIED) {
+        this.requireWsBit(this.workspaceFor(room.workspaceId, me).m, 'MANAGE_RECORDINGS');
+        if (room.type !== RoomType.VOICE || room.expiresAt) throw invalid('continuousRecording', 'continuous recording applies to permanent voice rooms only');
+        const next = crrValue(b.continuousRecording);
+        if (next !== room.continuousRecording) this.crrJournal(room.workspaceId, me, 'room', { on: room.continuousRecording ?? null }, { on: next ?? null }, room.id);
+        room.continuousRecording = next;
+      }
+      if (b.meetingAutorecord !== RecordingSetting.UNSPECIFIED) {
+        if (room.type !== RoomType.VOICE || !room.expiresAt) throw invalid('meetingAutorecord', 'meeting autorecord applies to temporary voice rooms only');
+        const next = crrValue(b.meetingAutorecord);
+        if (next !== room.meetingAutorecord) this.crrJournal(room.workspaceId, me, 'room_meeting_autorecord', { on: room.meetingAutorecord ?? null }, { on: next ?? null }, room.id);
+        room.meetingAutorecord = next;
+      }
+      room.recordingMode = this.crrMode(room);
       // ADR-0092: an image the caller uploaded to this workspace ("" = none); text and voice rooms.
       let picture: string | undefined;
       if (b.iconFileId !== undefined) {
@@ -6211,6 +6347,8 @@ class MockImpl {
         allowGuests: inv.allowGuests,
         ...(inv.expiresAt ? { expiresAt: inv.expiresAt } : {}),
         requiresApproval: requiresApproval(room.guestApproval, inv.requireApproval),
+        // ADR-0181 §2.3: the room records its meetings by itself, or a recording is running.
+        recorded: room.type === RoomType.VOICE && (room.recordingMode === RecordingMode.MEETING_AUTO || this.state.recordings.has(room.id)),
       });
     });
     // With a bearer: join as the current user; without one (allow_guests): a guest account.
@@ -7748,6 +7886,111 @@ class MockImpl {
   }
 
   private clockMs: number | null = null;
+  /** ADR-0181: the archive of «Переговоры» and the workspaces where recording is available. */
+  private conversations: MockConversation[] = [];
+  private crrWorkspaces = new Set<string>();
+
+  seedConversations(nowMs: number): void {
+    this.crrWorkspaces.add(IDS.workspaces.main);
+    this.conversations = conversationFixtures(IDS.workspaces.main, IDS.rooms.meeting, nowMs, { anna: IDS.users.anna, boris: IDS.users.boris, vera: IDS.users.vera });
+  }
+
+  private conversationOut(c: MockConversation): MessageInitShape<typeof ConversationSchema> {
+    const full = c.access === ConversationAccess.FULL;
+    const times = c.access === ConversationAccess.TIMES;
+    return {
+      id: c.id,
+      workspaceId: c.workspaceId,
+      roomId: c.roomId,
+      startedAt: timestampFromMs(c.startedAtMs),
+      ...(c.endedAtMs !== null ? { endedAt: timestampFromMs(c.endedAtMs) } : {}),
+      speechMs: BigInt(c.speechMs),
+      status: c.status,
+      access: c.access,
+      participantIds: times ? [] : c.participants,
+      summary: full ? c.summary : '',
+      audioDeleted: c.audioDeleted,
+      remarkCount: readableRemarks(c).length,
+    };
+  }
+
+  private conversationRoutes(): void {
+    const find = (id: string): MockConversation => {
+      const c = this.conversations.find((x) => x.id === id);
+      if (!c) throw notFound('conversation not found');
+      return c;
+    };
+    this.route('GET', '/api/rooms/:id/conversations', (c) => {
+      const room = this.roomFor(c.params[0] ?? '', this.uid(c));
+      const from = c.url.searchParams.get('from');
+      const to = c.url.searchParams.get('to');
+      const person = c.url.searchParams.get('people') ?? '';
+      const list = this.conversations
+        .filter((x) => x.roomId === room.id && (!from || x.startedAtMs >= Date.parse(from)) && (!to || x.startedAtMs < Date.parse(to)) && (!person || x.participants.includes(person)))
+        .sort((x, y) => y.startedAtMs - x.startedAtMs);
+      sendMsg(c.res, 200, ListConversationsResponseSchema, { conversations: list.map((x) => this.conversationOut(x)) });
+    });
+    this.route('GET', '/api/conversations/:id', (c) => {
+      this.uid(c);
+      const conv = find(c.params[0] ?? '');
+      sendMsg(c.res, 200, GetConversationResponseSchema, {
+        conversation: this.conversationOut(conv),
+        remarks: readableRemarks(conv).map((r) => ({
+          id: r.id,
+          userId: r.userId,
+          name: r.name,
+          startedAt: timestampFromMs(r.atMs),
+          durationMs: r.durationMs,
+          text: r.text,
+          status: r.status,
+          hasAudio: r.hasAudio && !conv.audioDeleted,
+        })),
+      });
+    });
+    this.route('GET', '/api/conversations/:id/remarks/:rid/audio', (c) => {
+      this.uid(c);
+      const conv = find(c.params[0] ?? '');
+      if (conv.audioDeleted || !readableRemarks(conv).some((r) => r.id === c.params[1])) throw notFound('remark not found');
+      const f = this.state.files.get(IDS.files.voice);
+      if (!f) throw notFound('remark not found');
+      send(c.res, 200, f.bytes, 'audio/ogg', { 'Cache-Control': 'private, max-age=3600' });
+    });
+    this.route('DELETE', '/api/conversations/:id', (c) => {
+      this.uid(c);
+      const conv = find(c.params[0] ?? '');
+      if (c.url.searchParams.get('audio_only') === '1') conv.audioDeleted = true;
+      else this.conversations = this.conversations.filter((x) => x !== conv);
+      noContent(c.res);
+    });
+  }
+
+  /** GET /api/search type=conversations (ADR-0181 §5.5) over the fixture archive. */
+  private conversationSearch(c: Ctx): void {
+    const p = (k: string): string => c.url.searchParams.get(k) ?? '';
+    const q = p('q');
+    const found = searchConversations(this.conversations, {
+      q,
+      room: p('room'),
+      fromMs: p('from') ? Date.parse(p('from')) : null,
+      toMs: p('to') ? Date.parse(p('to')) : null,
+      person: p('people'),
+    });
+    sendMsg(c.res, 200, SearchResponseSchema, {
+      sections: [
+        {
+          type: SearchType.CONVERSATIONS,
+          totalEstimate: found.length,
+          items: found.map(({ conv, remark }) => ({
+            snippet: remark ? markHit(remark.text, q) : conv.access === ConversationAccess.FULL ? (conv.summary.split('\n')[0] ?? '') : '',
+            workspaceId: conv.workspaceId,
+            at: timestampFromMs(remark ? remark.atMs : conv.startedAtMs),
+            authorId: remark?.userId ?? '',
+            ref: { case: 'conversation' as const, value: { conversationId: conv.id, roomId: conv.roomId, remarkId: remark?.id ?? '', speechMs: BigInt(conv.speechMs) } },
+          })),
+        },
+      ],
+    });
+  }
   /** ADR-0140: the order markers moved in («Прочитали» lists readers in it). */
   private readSeq = new Map<string, number>();
   private readSeqNext = 0;
@@ -9004,7 +9247,7 @@ class MockImpl {
         return t ? { task: b().taskOut(t, me, true) } : {};
       }
       const g = b().getTask(id, me);
-      return { task: g.task, subtasks: g.subtasks, related: g.related, ...(g.parent ? { parent: g.parent } : {}), ...(g.room ? { room: this.roomOut(g.room) } : {}), board: g.board };
+      return { task: g.task, subtasks: g.subtasks, related: g.related, lockedRelated: g.lockedRelated, ...(g.parent ? { parent: g.parent } : {}), ...(g.room ? { room: this.roomOut(g.room) } : {}), board: g.board };
     };
     const filterOf = (c: Ctx): TaskFilter | undefined => {
       const raw = q(c, 'filter');
@@ -9205,6 +9448,7 @@ class MockImpl {
       sendMsg(c.res, 200, BoardResponseSchema, { board: b().updateProject(c.params[0] ?? '', me, c.params[1] ?? '', r) });
     });
     this.boardRoute('DELETE', '/api/boards/:id/projects/:pid', (c, me) => sendMsg(c.res, 200, BoardResponseSchema, { board: b().deleteProject(c.params[0] ?? '', me, c.params[1] ?? '') }));
+    this.boardRoute('POST', '/api/tasks/:id/convert-to-project', (c, me) => sendMsg(c.res, 201, ConvertTaskToProjectResponseSchema, b().convertToProject(c.params[0] ?? '', me)));
     // views
     this.boardRoute('GET', '/api/boards/:id/views', (c, me) => sendMsg(c.res, 200, ListBoardViewsResponseSchema, { views: b().getBoard(c.params[0] ?? '', me).views }));
     this.boardRoute('POST', '/api/boards/:id/views', (c, me) => {
@@ -9334,6 +9578,10 @@ class MockImpl {
         items: r.items.map((x) => (x.message ? { item: { case: 'message' as const, value: this.msgOut(x.message, me) } } : { item: { case: 'activity' as const, value: x.activity as TaskActivity } })),
         hasMore: r.hasMore,
       });
+    });
+    // The status periods of a task («время в статусе»): oldest first, to unset = the open one.
+    this.boardRoute('GET', '/api/tasks/:id/status-spans', (c, me) => {
+      sendMsg(c.res, 200, TaskStatusSpansResponseSchema, { spans: b().statusSpans(c.params[0] ?? '', me) });
     });
     this.boardRoute('GET', '/api/me/task-notices', (c, me) => {
       if (q(c, 'after')) throw invalid('after', 'only before is supported');
@@ -9936,6 +10184,10 @@ class MockImpl {
             },
           ],
         });
+        return;
+      }
+      if (type === 'conversations') {
+        this.conversationSearch(c);
         return;
       }
       const hits = type === 'wiki' ? w().search(q(c, 'scope'), me, q(c, 'q'), limit) : [];

@@ -25,6 +25,7 @@ import { searchOf } from '../people/memberPickItems';
 import { MonthPicker } from '../calendar/MonthPicker';
 import { useToday } from '../calendar/MiniCalendar';
 import { doneType } from './model';
+import { keyOf } from './hotkeys';
 import { Dot, PALETTE, PRIORITIES, PRIORITY_LABEL, PriorityIcon, StatusIcon, colorCss, formatDue } from './visuals';
 import { asEnum } from '../../lib/enums';
 import { sortedProjects } from '../../lib/boards/projects';
@@ -85,6 +86,8 @@ export function ChoiceMenu({
   emptyText,
   loading,
   wrap = false,
+  accent = true,
+  fieldShortcut,
   ...shell
 }: MenuShell & {
   groups: ReadonlyArray<PickerGroup<Choice>>;
@@ -102,6 +105,10 @@ export function ChoiceMenu({
   loading?: boolean;
   /** Long names (tasks): the label wraps to two lines, the caption goes under it, the full text is the tooltip. */
   wrap?: boolean;
+  /** The active row on the neutral fill (see PickerPanelProps.accent). */
+  accent?: boolean;
+  /** A key cap in the search field: the menu's own hotkey (status «S», priority «P»). */
+  fieldShortcut?: string;
 }): ReactNode {
   const [open, setOpen] = useOpen(shell);
   const input = useRef<HTMLInputElement>(null);
@@ -139,6 +146,8 @@ export function ChoiceMenu({
             placeholder={placeholder}
             label={label}
             digits={digits}
+            accent={accent}
+            {...(fieldShortcut ? { fieldShortcut } : {})}
             height={320}
             {...(onInput ? { onInput } : {})}
             {...(emptyText ? { emptyText } : {})}
@@ -215,7 +224,9 @@ export function StatusMenu({
     ],
     [statuses, value, blocked, overridable, blockedNote],
   );
-  return <ChoiceMenu {...shell} groups={groups} onPick={(c) => onPick(c.id)} placeholder={t('boards.menu.status')} label={t('boards.f.status')} digits testId="status-menu" />;
+  // The active row is the neutral fill, like the hover of list rows: the menu reads as the task's
+  // own status, not a choice; the check of the current status carries the meaning.
+  return <ChoiceMenu {...shell} groups={groups} onPick={(c) => onPick(c.id)} placeholder={t('boards.menu.status')} label={t('boards.f.status')} digits accent={false} fieldShortcut={keyOf('status')} testId="status-menu" />;
 }
 
 const NO_STATUSES: BoardStatus[] = [];
@@ -231,7 +242,7 @@ export function PriorityMenu({ value, onPick, ...shell }: MenuShell & { value: T
     ],
     [value],
   );
-  return <ChoiceMenu {...shell} groups={groups} onPick={(c) => onPick(asEnum(TaskPriority, Number(c.id)))} placeholder={t('boards.menu.priority')} label={t('boards.f.priority')} digits testId="priority-menu" />;
+  return <ChoiceMenu {...shell} groups={groups} onPick={(c) => onPick(asEnum(TaskPriority, Number(c.id)))} placeholder={t('boards.menu.priority')} label={t('boards.f.priority')} digits fieldShortcut={keyOf('priority')} testId="priority-menu" />;
 }
 
 // ------------------------------------------------------------------ assignees

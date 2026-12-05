@@ -23,6 +23,7 @@ import (
 	"github.com/calaba/calaba/server/internal/blob"
 	"github.com/calaba/calaba/server/internal/boards"
 	"github.com/calaba/calaba/server/internal/calendar"
+	"github.com/calaba/calaba/server/internal/crr"
 	"github.com/calaba/calaba/server/internal/db"
 	"github.com/calaba/calaba/server/internal/db/sqlc"
 	"github.com/calaba/calaba/server/internal/events"
@@ -105,6 +106,7 @@ func (h *Handlers) Routes(mux httpx.Router, wrap func(http.Handler) http.Handler
 	handle("GET /api/workspaces/{id}", h.get)
 	handle("PATCH /api/workspaces/{id}", h.update)
 	handle("GET /api/workspaces/{id}/audit", h.audit)
+	handle("GET /api/workspaces/{id}/recording-log", h.recordingLog)
 	handle("GET /api/workspaces/{id}/two-factor/summary", h.twoFactorSummary)
 	handle("DELETE /api/workspaces/{id}", h.delete)
 	handle("POST /api/workspaces/{id}/join", h.joinOpen)
@@ -373,7 +375,21 @@ func Snapshot(ctx context.Context, q *sqlc.Queries, pl *plans.Service, ws sqlc.W
 		Permissions: bits, Categories: pbconv.Categories(cats), Recordings: recordings, Roles: pbconv.Roles(roles),
 		Badges: pbconv.Badges(badges), Backgrounds: pbconv.Backgrounds(backgrounds), Sounds: pbconv.Sounds(sounds),
 		Boards: bs, UnreadTaskIds: unread, SipCalls: sipCalls, SipMissed: uint32(max(sipMissed, 0)), Apps: pbconv.WorkspaceApps(apps), BoardCategories: boardCats, BoardFavoriteFolders: favFolders, //nolint:gosec // ≤ 999
-		RoomLastMessages: lastMessages, Departments: pbconv.Departments(departments)}, nil
+		RoomLastMessages: lastMessages, Departments: pbconv.Departments(departments), CrrAvailable: crrAvailable(ctx, pl, ws, role, viewerBot)}, nil
+}
+
+// crrAvailable: continuous recording can run in the workspace — the deployment allows it
+// (CRR_ENABLED, CRR_WORKSPACES) and the plan includes it (ADR-0181 §10, open question 1); never
+// shown to guests and bots, who read nothing of the archive. A failed plan read counts as «no».
+// The plan is read through pl, the snapshot's own plans service (the instance whose cache its
+// app invalidates), never the process default: that may be another app's service, whose cache
+// nobody invalidates — it kept a stale plan for the other app's requests (CI shard app-4).
+func crrAvailable(ctx context.Context, pl *plans.Service, ws sqlc.Workspace, role perm.Role, bot bool) bool {
+	if role == perm.RoleGuest || bot || !crr.CurrentGate().Allows(ws.ID) {
+		return false
+	}
+	ok, err := pl.AllowsContinuousRecording(ctx, ws.ID)
+	return ok && err == nil
 }
 
 // MemberPB loads a member's role ids and converts the membership row.
@@ -594,7 +610,7 @@ func (h *Handlers) get(w http.ResponseWriter, r *http.Request) error {
 }
 
 func (h *Handlers) update(w http.ResponseWriter, r *http.Request) error {
-	wsID, role, err := requireManage(r)
+	wsID, bits, role, err := access(r)
 	if err != nil {
 		return err
 	}
@@ -602,7 +618,17 @@ func (h *Handlers) update(w http.ResponseWriter, r *http.Request) error {
 	if err := httpx.Decode(w, r, &req); err != nil {
 		return err
 	}
+	// Recording settings alone (ADR-0181 §6.3) need no MANAGE_WORKSPACE: checkRecording.
+	recording, recordingOnly := recordingFields(&req)
+	if !recordingOnly && !bits.Has(perm.ManageWorkspace) {
+		return httpx.Forbidden("MANAGE_WORKSPACE required")
+	}
 	p := sqlc.UpdateWorkspaceParams{ID: wsID}
+	if recording {
+		if err := checkRecording(&req, bits, role, &p); err != nil {
+			return err
+		}
+	}
 	if req.Slug != nil {
 		if err := ValidateSlug(req.GetSlug()); err != nil {
 			return err
@@ -717,8 +743,16 @@ func (h *Handlers) update(w http.ResponseWriter, r *http.Request) error {
 		}
 	}
 	twoFactorChanged := false
-	if req.OwnerSeesPrivate != nil || req.RequireTwoFactor != nil {
+	var was sqlc.Workspace // before the recording settings changed
+	var frozen []uuid.UUID // rooms the key fixed to «off» (applyRecording)
+	if req.OwnerSeesPrivate != nil || req.RequireTwoFactor != nil || recording {
 		err = h.db.Tx(r.Context(), func(q *sqlc.Queries) error {
+			if recording {
+				var err error
+				if was, err = applyRecording(r.Context(), q, wsID, uid(r), p, &frozen); err != nil {
+					return err
+				}
+			}
 			if req.OwnerSeesPrivate != nil {
 				n, err := q.SetOwnerSeesPrivate(r.Context(), sqlc.SetOwnerSeesPrivateParams{ID: wsID, On: req.GetOwnerSeesPrivate()})
 				if err != nil {
@@ -762,6 +796,13 @@ func (h *Handlers) update(w http.ResponseWriter, r *http.Request) error {
 	h.events.Workspace(r.Context(), wsID, &v1.DispatchEvent{Event: &v1.DispatchEvent_WorkspaceUpdate{WorkspaceUpdate: &v1.WorkspaceUpdate{Workspace: pb}}})
 	if mediaChanged {
 		h.publishRoomMedia(r.Context(), ws)
+	} else if recording {
+		// Room.recording_mode is effective: the voice rooms whose recording changed.
+		evs, err := recordingRoomUpdates(r.Context(), h.db.Q, was, ws, frozen)
+		if err != nil {
+			return err
+		}
+		h.events.WorkspaceEvents(r.Context(), wsID, evs)
 	}
 	httpx.Write(w, http.StatusOK, &v1.UpdateWorkspaceResponse{Workspace: pb})
 	return nil
@@ -782,14 +823,14 @@ func (h *Handlers) publishRoomMedia(ctx context.Context, ws sqlc.Workspace) {
 	for _, o := range ovs {
 		byRoom[o.RoomID] = append(byRoom[o.RoomID], o)
 	}
-	defaults := pbconv.WorkspaceDefaults(ws)
+	defaults, env := pbconv.WorkspaceDefaults(ws), crr.EnvOf(ctx, ws)
 	var evs []*v1.DispatchEvent
 	for _, room := range rs {
 		if room.Type != "voice" {
 			continue
 		}
 		evs = append(evs, &v1.DispatchEvent{Event: &v1.DispatchEvent_RoomUpdate{
-			RoomUpdate: &v1.RoomUpdate{Room: pbconv.Room(room, defaults, byRoom[room.ID])},
+			RoomUpdate: &v1.RoomUpdate{Room: pbconv.Room(room, defaults, byRoom[room.ID], env)},
 		}})
 	}
 	h.events.WorkspaceEvents(ctx, ws.ID, evs)

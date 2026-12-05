@@ -28,6 +28,7 @@ import {
   type BoardView,
   type BoardWebhook,
   type EstimateScale,
+  type LockedTask,
   type TaskChecklist,
   type TaskMilestone,
   type CreateTaskRequestSchema,
@@ -39,6 +40,7 @@ import {
   type TaskRelationKind,
   type UpdateTaskRequestSchema,
   type TaskResponse,
+  type TaskStatusSpan,
   type TaskNotice,
   type TaskUpdate,
   type WorkspaceSnapshot,
@@ -96,6 +98,10 @@ import { historyPage, type HistoryPage } from '../lib/boards/history';
 export interface TaskDetail {
   subtasks: string[];
   related: string[];
+  /** Related tasks I cannot open, by id: key, title, status only (CBF-248, ADR-0182). */
+  locked: Readonly<Record<string, LockedTask>>;
+  /** The relation sides the last full answer resolved (in `related`, in `locked` or hidden), joined by ",". */
+  resolved: string;
   parentId: string;
   roomId: string;
   loaded: boolean;
@@ -127,6 +133,7 @@ function rememberRoom(room: Room | undefined): void {
 /** Sign-out: nothing of the boards stays. */
 export function resetBoards(): void {
   taskRooms.clear();
+  statusSpans.clear();
   useBoards.getState().reset();
   useAutomations.getState().reset();
   useTaskDetails.getState().reset();
@@ -611,6 +618,9 @@ function applyTaskResponse(r: TaskResponse, full = false): void {
   const detail: TaskDetail = {
     subtasks: r.subtasks.length || !prev ? r.subtasks.sort(byPosition).map((x) => x.id) : prev.subtasks,
     related: r.related.length || !prev ? r.related.map((x) => x.id) : prev.related,
+    // Only the full answer (GET) carries them; another keeps what it had.
+    locked: full || !prev ? Object.fromEntries(r.lockedRelated.map((x) => [x.id, x])) : prev.locked,
+    resolved: full || !prev ? task.relations.map((x) => (x.taskId === task.id ? x.relatedId : x.taskId)).join(',') : prev.resolved,
     parentId: task.parentId,
     roomId: r.room?.id ?? prev?.roomId ?? task.roomId,
     loaded: prev?.loaded || !!r.room,
@@ -1266,6 +1276,25 @@ export async function loadHistory(taskId: string, before = ''): Promise<HistoryP
   }
 }
 
+// The status spans of a task for the hover of its status (a session cache): kept until the task
+// changes its status again — the open period is the clock of the tooltip, closed ones are final.
+const statusSpans = new Map<string, { statusId: string; spans: TaskStatusSpan[] }>();
+
+/** The spans of a task for the «время в статусе» tooltip: cached, refetched after a status change. null on failure. */
+export async function loadStatusSpans(taskId: string): Promise<TaskStatusSpan[] | null> {
+  const statusId = useBoards.getState().tasks[taskId]?.statusId ?? '';
+  const hit = statusSpans.get(taskId);
+  if (hit && (hit.statusId === statusId || statusId === '')) return hit.spans;
+  try {
+    const spans = (await boardsApi.tasks.statusSpans(taskId)).spans;
+    statusSpans.set(taskId, { statusId, spans });
+    return spans;
+  } catch (e) {
+    log.warn('task status spans failed', e);
+    return null;
+  }
+}
+
 /** Bulk actions of the list (status, priority, labels, assignee, archive): one request per task. */
 export async function bulkUpdate(ids: readonly string[], patch: TaskPatch): Promise<void> {
   // A status for many: the tasks the approval gate holds stay, one toast names them.
@@ -1379,17 +1408,32 @@ export const updateProject = (boardId: string, id: string, init: Parameters<type
   projectCall(boardsApi.projects.update(boardId, id, init));
 export const deleteProject = (boardId: string, id: string): Promise<boolean> => projectCall(boardsApi.projects.remove(boardId, id)).then((b) => !!b);
 
-/** «Превратить в проект» (ADR-0175 §7): true when the server took it; the moved subtasks come as TASK_UPDATE. */
+const converting = new Set<string>();
+
+/**
+ * «Превратить в проект» (ADR-0175 §7): true when the server took it; the moved subtasks come as
+ * TASK_UPDATE. The conversion archives the task, so — as «Архивировать» — it leaves the store and
+ * its open view closes (the server's TASK_DELETE alone leaves the panel on a task that is gone: an
+ * endless spinner). One request per task at a time.
+ */
 export async function convertTaskToProject(taskId: string): Promise<boolean> {
+  if (converting.has(taskId)) return false;
+  converting.add(taskId);
   try {
     const r = await boardsApi.tasks.convertToProject(taskId);
-    if (r.board) useBoards.getState().upsertBoard(r.board);
+    const s = useBoards.getState();
+    if (r.board) s.upsertBoard(r.board);
+    s.removeTask(taskId);
+    s.dropRecent(taskId);
+    if (useBoardsUi.getState().taskId === taskId) useBoardsUi.getState().openTask(null);
     toast.success(t('projects.converted', { name: r.project?.name ?? '', n: r.moved }));
     return true;
   } catch (e) {
     if (e instanceof ApiError && e.status === 403) toast.error(t('boards.err.forbidden'));
     else projectFail(e);
     return false;
+  } finally {
+    converting.delete(taskId);
   }
 }
 

@@ -11,12 +11,15 @@ import { deMusic } from './music';
 import { deMedia } from './media';
 import { deMail } from './mail';
 import { deRecording } from './recording';
+import { deConversations } from './conversations';
 import { deAnnot } from './annot';
+import { deStreamQuality } from './streamQuality';
 import { dePeople } from './people';
 import { deFormer } from './former';
 import { deAccount } from './account';
 import { deTwoFactor } from './twoFactor';
 import { dePrivacy } from './privacy';
+import { deCrr } from './crr';
 import { deModeration } from './moderation';
 import { deReport } from './report';
 import { dePicker } from './picker';
@@ -99,11 +102,14 @@ export const de: Dict = {
   ...deAccount,
   ...deTwoFactor,
   ...dePrivacy,
+  ...deCrr,
   ...deModeration,
   ...deReport,
   ...deMail,
   ...deRecording,
+  ...deConversations,
   ...deAnnot,
+  ...deStreamQuality,
   ...dePicker,
   ...deRoles,
   ...deCalendar,

@@ -58,6 +58,12 @@ var botRouteGroups = []botRouteGroup{
 		"PUT /api/workspaces/{id}/calendar-subscription",
 		"DELETE /api/workspaces/{id}/calendar-subscription",
 	}},
+	{access: botDeny, why: "the archive of recorded conversations (ADR-0181 §6.4, §12.6): never a bot, as itself or on behalf of its owner — VIEW_CONVERSATIONS is never a bot's, whatever its roles", routes: []string{
+		"GET /api/rooms/{id}/conversations",
+		"GET /api/conversations/{id}",
+		"GET /api/conversations/{id}/remarks/{rid}/audio",
+		"DELETE /api/conversations/{id}",
+	}},
 	{access: botDeny, why: "favourite boards (CBF-242): a person's own star in the sidebar, no use to a bot", routes: []string{
 		"PUT /api/boards/{id}/favorite",
 		"DELETE /api/boards/{id}/favorite",
@@ -120,6 +126,10 @@ var botRouteGroups = []botRouteGroup{
 	{access: botPublic, why: "the IVR worker (ADR-0117 §2): its own bearer token (IVR_AGENT_TOKEN), never a user's or a bot's", routes: []string{
 		"GET /api/internal/ivr-agent",
 		"GET /api/internal/ivr-agent/files/{id}",
+	}},
+	{access: botPublic, why: "the room recorder (ADR-0181 §3): its own bearer token (RECORDER_AGENT_TOKEN), never a user's or a bot's", routes: []string{
+		"GET /api/internal/recorder-agent",
+		"PUT /api/internal/recorder/phrases/{id}",
 	}},
 	{access: botPublic, why: "the SIP registration agent (ADR-0121): its own bearer token (SIPREG_AGENT_TOKEN), never a user's or a bot's", routes: []string{
 		"GET /api/internal/sipreg-agent",
@@ -196,6 +206,7 @@ var botRouteGroups = []botRouteGroup{
 		"POST /api/workspaces/{id}/bans",
 		"DELETE /api/workspaces/{id}/bans/{userId}",
 		"GET /api/workspaces/{id}/audit",
+		"GET /api/workspaces/{id}/recording-log",
 		"GET /api/workspaces/{id}/achievements",
 		"GET /api/workspaces/{id}/members/{userId}/achievements",
 	}},
@@ -341,6 +352,7 @@ var botRouteGroups = []botRouteGroup{
 		"DELETE /api/tasks/{id}/watchers",
 		"PUT /api/tasks/{id}/read",
 		"GET /api/tasks/{id}/activity",
+		"GET /api/tasks/{id}/status-spans",
 		"GET /api/tasks/{id}/mention-access",
 		"GET /api/t/{key}",
 		"GET /api/workspaces/{id}/board-categories",
@@ -445,6 +457,7 @@ var botRouteGroups = []botRouteGroup{
 		"PATCH /api/canvas/comments/{id}",
 		"PATCH /api/canvas/items/{id}",
 		"POST /api/canvas/items/{id}/comments",
+		"POST /api/canvas/items/{id}/files",
 		"POST /api/canvas/items/{id}/link",
 		"POST /api/canvas/items/{id}/restore",
 		"POST /api/canvas/items/{id}/take-over",

@@ -79,6 +79,13 @@ type Service struct {
 	// OnEgress receives egress webhook events (meeting recording, ADR-0025); an error makes
 	// LiveKit redeliver the event.
 	OnEgress func(ctx context.Context, event string, info *EgressInfo) error
+	// OnVoiceChange observes every changed voice state of a workspace user (not DM calls),
+	// after VOICE_STATE_UPDATE: continuous recording keeps who heard what (ADR-0181 §6.4).
+	OnVoiceChange func(ctx context.Context, wsID uuid.UUID, c voice.Change)
+	// OnPersonJoined is told that a person's device was admitted into the call of a workspace
+	// room (participant_joined; not a DM): the meeting autorecord counts people (ADR-0181 §2).
+	// It must not block. nil = nobody.
+	OnPersonJoined func(ctx context.Context, room uuid.UUID)
 	// Calls gates the voice session of a DM (one-to-one calls, ADR-0034, dm.go); nil = no
 	// calls: a DM cannot be joined.
 	Calls CallGate
@@ -517,6 +524,9 @@ func (s *Service) publishVoice(ctx context.Context, wsID uuid.UUID, c voice.Chan
 	}
 	if !c.Changed() {
 		return
+	}
+	if s.OnVoiceChange != nil {
+		defer s.OnVoiceChange(context.WithoutCancel(ctx), wsID, c)
 	}
 	// The user's CURRENT state is read and published under the workspace voice lock. Each
 	// change used to publish its own snapshot after unlocking, so of two concurrent changes

@@ -1,4 +1,5 @@
 import * as ContextMenu from '../../components/radix/context-menu';
+import { auxOpenProps, boardPath } from '../../lib/newTab';
 import * as Dropdown from '../../components/radix/dropdown-menu';
 import { BoardFeature, type Board } from '@calaba/protocol';
 import {
@@ -87,7 +88,7 @@ import { hasBit, settingsEntryTab, MANAGE_BOARD } from './model';
 import { useFeatureOn } from './useBoardView';
 import { SavedRow, useSavedSearchesLoad } from './SavedSearches';
 import { MoreRow, SB, ShowSub, catKey, openCustomize, folderSbKey, stepGroup, useSbCountedKeys, useSbHidden, useSbHiddenKeys, useSbOrder, useTopKeys, useUncategorizedLabel } from './SidebarMore';
-import { ACT, BOARD_ROW, DROP_INTO, NESTED_ROW, REST, ROW_MORE, ROW_TRAIL, TRAIL_CELL, TRAIL_COUNT } from './sidebarRow';
+import { ACT, BOARD_ROW, DROP_INTO, NESTED_ROW, NO_RING, REST, ROW_FOCUS, ROW_MORE, ROW_TRAIL, STAR_TOGGLE, TRAIL_CELL, TRAIL_COUNT } from './sidebarRow';
 import { useTaskSearch } from '../../stores/taskSearch';
 
 export { BOARD_ROW, ROW_TRAIL } from './sidebarRow';
@@ -142,7 +143,7 @@ function HeaderMore({ label, items, testId, open, onOpenChange }: { label: strin
           type="button"
           data-row-menu
           aria-label={label}
-          className="absolute right-1.5 top-[calc(50%+var(--hdr-pt)/2)] grid size-6 -translate-y-1/2 place-items-center rounded-[var(--radius-icon)] text-muted opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/cat:opacity-100 data-[state=open]:opacity-100 mobile:right-1.5 mobile:size-11 mobile:opacity-100"
+          className="absolute right-1.5 top-[calc(50%+var(--hdr-pt)/2)] grid size-6 -translate-y-1/2 place-items-center rounded-[var(--radius-icon)] text-muted opacity-0 hover:bg-hover hover:text-fg focus-visible:bg-hover focus-visible:opacity-100 group-hover/cat:opacity-100 data-[state=open]:opacity-100 mobile:right-1.5 mobile:size-11 mobile:opacity-100"
           data-testid={`${testId}-more`}
         >
           <Ellipsis className="size-4" aria-hidden />
@@ -423,9 +424,14 @@ export function BoardsList({ workspaceId }: { workspaceId: string }): ReactNode 
   return (
     <div
       ref={attachList}
-      className="scrollbar-none relative min-h-0 flex-1 overflow-y-auto px-2 pt-1 mobile:px-0 mobile:pt-1"
+      className={cx('scrollbar-none relative min-h-0 flex-1 overflow-y-auto px-2 pt-1 mobile:px-0 mobile:pt-1', NO_RING)}
       style={{ paddingBottom: 'calc(var(--island-height, 0px) + 20px)' }}
       onClickCapture={(e) => {
+        // A mouse or touch press leaves no focus on a row's button (CBF-255): Chromium turns
+        // :focus-visible on for the focused element at the next key press, so the clicked row lit
+        // up on any key. A menu or a rename field took the focus elsewhere already — untouched.
+        const el = document.activeElement;
+        if (e.detail > 0 && el instanceof HTMLButtonElement && e.currentTarget.contains(el)) el.blur();
         if (suppress.current) {
           e.stopPropagation();
           e.preventDefault();
@@ -462,7 +468,7 @@ export function BoardsList({ workspaceId }: { workspaceId: string }): ReactNode 
           <button
             type="button"
             onClick={() => useBoardsUi.getState().openSettings({ boardId: '', workspaceId })}
-            className="mt-1 flex w-full items-center gap-2 rounded-[var(--radius-card)] border border-dashed border-line py-2 pl-3 pr-3 text-left text-caption text-muted hover:bg-hover hover:text-fg mobile:mx-3 mobile:w-[calc(100%-1.5rem)]"
+            className="mt-1 flex w-full items-center gap-2 rounded-[var(--radius-card)] border border-dashed border-line py-2 pl-3 pr-3 text-left text-caption text-muted hover:bg-hover hover:text-fg focus-visible:bg-hover mobile:mx-3 mobile:w-[calc(100%-1.5rem)]"
             data-testid="boards-empty"
           >
             <Plus className="size-[18px] shrink-0" aria-hidden />
@@ -562,7 +568,7 @@ function GroupHeader({
           aria-label={collapsed ? t('shell.categoryExpand', { name: label }) : t('shell.categoryCollapse', { name: label })}
           title={label}
           className={cx(
-            'flex h-full min-w-0 flex-1 items-center gap-1 rounded-[var(--radius-row)] pl-3 text-left transition-colors duration-[var(--motion-fast)] hover:text-fg mobile:pl-3',
+            'flex h-full min-w-0 flex-1 items-center gap-1 rounded-[var(--radius-row)] pl-3 text-left transition-colors duration-[var(--motion-fast)] hover:text-fg focus-visible:text-fg mobile:pl-3',
             GROUP_LABEL,
             section && 'font-semibold text-fg/80 mobile:text-muted',
           )}
@@ -628,7 +634,7 @@ function SharedEditBanner(): ReactNode {
       <button
         type="button"
         onClick={() => useBoardsUi.getState().setSharedEdit(null)}
-        className="h-6 shrink-0 rounded-[var(--radius-icon)] px-2 font-semibold text-fg hover:bg-hover"
+        className="h-6 shrink-0 rounded-[var(--radius-icon)] px-2 font-semibold text-fg hover:bg-hover focus-visible:bg-hover"
         data-testid="boards-shared-edit-done"
       >
         {t('boards.editSharedDone')}
@@ -1015,7 +1021,7 @@ function MyTasksRow({ workspaceId }: { workspaceId: string }): ReactNode {
   const items = (kit: MenuKit): ReactNode => <ShowSub kit={kit} itemKey={SB.myTasks} />;
   return (
     <WithContext items={items} testId="my-tasks-context">
-      <div {...longPress} className={cx('group/board relative flex items-center rounded-[var(--radius-card)] mobile:rounded-none', BOARD_ROW, active ? 'bg-active' : ROW_HOVER)} data-testid="my-tasks-row">
+      <div {...longPress} className={cx('group/board relative flex items-center rounded-[var(--radius-card)] mobile:rounded-none', BOARD_ROW, active ? 'bg-active' : cx(ROW_HOVER, ROW_FOCUS))} data-testid="my-tasks-row">
         <button
           type="button"
           onClick={() => showBoard(workspaceId, MY_TASKS)}
@@ -1375,12 +1381,13 @@ const BoardRow = memo(function BoardRow({
             if (!(e.target as HTMLElement).closest('[data-row-menu]')) longPress.onPointerDown?.(e);
             onPointerDown(e, id, place);
           }}
-          className={cx('group/board relative flex items-center rounded-[var(--radius-card)] mobile:static mobile:rounded-none', nested ? NESTED_ROW : BOARD_ROW, active ? 'bg-active' : ROW_HOVER, dragging && 'opacity-40')}
+          className={cx('group/board relative flex items-center rounded-[var(--radius-card)] mobile:static mobile:rounded-none', nested ? NESTED_ROW : BOARD_ROW, active ? 'bg-active' : cx(ROW_HOVER, ROW_FOCUS), dragging && 'opacity-40')}
           data-testid={place === 'fav' ? 'board-fav-row' : place === 'hidden' ? 'board-hidden-row' : 'board-row'}
         >
           <button
             type="button"
             onClick={() => showBoard(workspaceId, id)}
+            {...auxOpenProps(boardPath(id))}
             aria-current={active ? 'page' : undefined}
             className={cx(
               'flex h-full min-w-0 flex-1 items-center gap-2 text-left text-list mobile:gap-3 mobile:text-list',
@@ -1402,17 +1409,13 @@ const BoardRow = memo(function BoardRow({
               ) : null}
             </span>
             <span className={ROW_TRAIL}>
-              {/* The star cell: my star at rest in «Доски»; the toggle takes it on hover. */}
-              <span className={cx('grid w-6 shrink-0 place-items-center mobile:hidden', REST)}>
-                {favorite && place === 'all' ? <Star className="size-3.5 text-warn" fill="currentColor" aria-label={t('boards.fav.marked')} data-testid="board-fav-mark" /> : null}
-              </span>
               {/* Unseen: a badge; otherwise just the total, grey text (docs/08); the ⋯ takes the cell on hover. */}
               <span className={cx(TRAIL_CELL, REST, mine > 0 ? 'mobile:visible' : 'mobile:hidden')} title={mine > 0 ? t('boards.myOpen') : undefined}>
                 {mine > 0 ? fresh ? <CountBadge count={mine} tone="accent" /> : <span className={TRAIL_COUNT}>{mine > 99 ? '99+' : mine}</span> : null}
               </span>
             </span>
           </button>
-          {/* Desktop hover: the star toggle in the star cell (the phone has it in the ⋯ / long-press menu). */}
+          {/* Desktop hover only (CBF-256): the star toggle left of the ⋯, filled for a favourite (the phone has it in the ⋯ / long-press menu). */}
           {!hidden ? (
             <Tip label={favorite ? t('boards.fav.remove') : t('boards.fav.add')}>
               <button
@@ -1421,7 +1424,7 @@ const BoardRow = memo(function BoardRow({
                 aria-label={favorite ? t('boards.fav.removeNamed', { name }) : t('boards.fav.addNamed', { name })}
                 aria-pressed={favorite}
                 onClick={() => void setBoardFavorite(id, !favorite)}
-                className={cx('absolute right-[34px] top-1/2 grid size-6 -translate-y-1/2 place-items-center rounded-[var(--radius-icon)] mobile:hidden', ACT, favorite ? 'text-warn' : 'text-muted hover:text-fg')}
+                className={cx(STAR_TOGGLE, ACT, favorite ? 'text-warn' : 'text-muted hover:text-fg')}
                 data-testid="board-fav-toggle"
               >
                 <Star className="size-4" fill={favorite ? 'currentColor' : 'none'} aria-hidden />
@@ -1575,7 +1578,7 @@ function ArchivedBoards({ workspaceId, live }: { workspaceId: string; live: numb
       {open ? (
         <div className="flex flex-col gap-px pt-0.5">
           {list.map((b) => (
-            <div key={b.id} className={cx('group/arch flex items-center gap-2 rounded-[var(--radius-card)] text-list text-muted', BOARD_ROW, ROW_HOVER)} data-testid="archived-board">
+            <div key={b.id} className={cx('group/arch flex items-center gap-2 rounded-[var(--radius-card)] text-list text-muted', BOARD_ROW, ROW_HOVER, ROW_FOCUS)} data-testid="archived-board">
               <span className="grid w-[18px] shrink-0 place-items-center text-[15px] leading-none opacity-60" aria-hidden>
                 {b.emoji || <SquareKanban className="size-[18px]" />}
               </span>
@@ -1589,7 +1592,7 @@ function ArchivedBoards({ workspaceId, live }: { workspaceId: string; live: numb
                       if (r) drop(b.id);
                     })
                   }
-                  className="grid size-6 shrink-0 place-items-center rounded-[var(--radius-icon)] hover:bg-hover hover:text-fg"
+                  className="grid size-6 shrink-0 place-items-center rounded-[var(--radius-icon)] hover:bg-hover hover:text-fg focus-visible:bg-hover"
                   data-testid="board-restore"
                 >
                   <ArchiveRestore className="size-4" aria-hidden />
@@ -1600,7 +1603,7 @@ function ArchivedBoards({ workspaceId, live }: { workspaceId: string; live: numb
                   type="button"
                   aria-label={t('boards.deleteBoard')}
                   onClick={() => setPurge(b)}
-                  className="grid size-6 shrink-0 place-items-center rounded-[var(--radius-icon)] hover:bg-hover hover:text-danger-text"
+                  className="grid size-6 shrink-0 place-items-center rounded-[var(--radius-icon)] hover:bg-hover hover:text-danger-text focus-visible:bg-hover"
                   data-testid="board-purge"
                 >
                   <Trash2 className="size-4" aria-hidden />

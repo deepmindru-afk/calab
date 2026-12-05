@@ -10,12 +10,15 @@ import { ruMusic } from './music';
 import { ruMedia } from './media';
 import { ruMail } from './mail';
 import { ruRecording } from './recording';
+import { ruConversations } from './conversations';
 import { ruAnnot } from './annot';
+import { ruStreamQuality } from './streamQuality';
 import { ruPeople } from './people';
 import { ruFormer } from './former';
 import { ruAccount } from './account';
 import { ruTwoFactor } from './twoFactor';
 import { ruPrivacy } from './privacy';
+import { ruCrr } from './crr';
 import { ruModeration } from './moderation';
 import { ruReport } from './report';
 import { ruPicker } from './picker';
@@ -98,11 +101,14 @@ export const ru = {
   ...ruAccount,
   ...ruTwoFactor,
   ...ruPrivacy,
+  ...ruCrr,
   ...ruModeration,
   ...ruReport,
   ...ruMail,
   ...ruRecording,
+  ...ruConversations,
   ...ruAnnot,
+  ...ruStreamQuality,
   ...ruPicker,
   ...ruRoles,
   ...ruCalendar,

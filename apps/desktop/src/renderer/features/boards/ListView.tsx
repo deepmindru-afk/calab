@@ -24,10 +24,12 @@ import { memberName } from '../../stores/workspaces';
 import { AssigneeStack } from './AssigneeStack';
 import { LabelsOverflow, stopClick, type LabelItem } from './LabelsOverflow';
 import { AssigneeMenu, DateMenu, LabelMenu, MemberAvatar, PriorityMenu, StatusMenu, useToday } from './menus';
+import { StatusSpansTip } from './StatusSpansTip';
 import { doneType, hasBit, mayArchiveTask, mayEditTask, sortedStatuses, CREATE_TASKS, MANAGE_BOARD } from './model';
 import { ApprovalTag } from './Approvals';
 import { PointsBadge } from './PointsBadge';
 import { featureOn, groupOn, sortOn } from '../../lib/boards/features';
+import { useTaskAux } from '../../lib/newTab';
 import { tabClick } from './TaskTabs';
 import { ChecklistBadge, MilestoneBadge, TaskContextMenu, useBlockedStatuses } from './TaskCard';
 import { useDisabledFeatures, useMatchCtx } from './useBoardView';
@@ -771,6 +773,7 @@ export const ListRow = memo(function ListRow({
   const disabled = useDisabledFeatures(boardId);
   const today = useToday();
   const me = myUserId();
+  const aux = useTaskAux(task?.key);
   if (!task) return null;
   const on = (f: BoardFeature): boolean => featureOn(disabled, f);
   const canEdit = mayEditTask(task, perms, me);
@@ -778,6 +781,9 @@ export const ListRow = memo(function ListRow({
   const done = doneType(status?.type);
   const stop = (e: MouseEvent): void => e.stopPropagation();
   const req = (k: string): { open?: boolean; onOpenChange?: (v: boolean) => void } => (menu === k ? { open: true, onOpenChange: (v) => !v && useBoardsUi.getState().closeMenu() } : {});
+  // The status menu is store-driven on a click too (CBF-252): the «время в статусе» tip steps
+  // aside for it, and the click and the S hotkey share one path.
+  const statusReq = { open: menu === 'status', onOpenChange: (v: boolean) => (v ? useBoardsUi.getState().openMenu(id, 'status') : useBoardsUi.getState().closeMenu()) };
   const names = task.assignees.map((a) => memberName(workspaceId, a.userId)).join(', ');
   const assigneeTip = names ? t('boards.tip.assignees', { names }) : t('boards.tip.noAssignee');
   const dueTip = task.dueOn ? t(isOverdue(task.dueOn, today, done) ? 'boards.tip.dueOverdue' : 'boards.tip.due', { date: formatDue(task.dueOn, today) }) : t('boards.f.dueOn');
@@ -799,6 +805,7 @@ export const ListRow = memo(function ListRow({
         data-depth={depth || undefined}
         data-context={context || undefined}
         onClick={(e) => onClick(id, e)}
+        {...aux}
         className={cx(
           'group/row flex h-9 cursor-default items-center gap-2 border-b border-line pl-2 pr-3 text-control mobile:h-auto mobile:select-none mobile:min-h-14 mobile:flex-wrap mobile:content-center mobile:gap-y-0 mobile:py-2',
           // The tree connector reaches past its flex line on the phone; the row's edges cut it.
@@ -853,11 +860,13 @@ export const ListRow = memo(function ListRow({
           </span>
         ) : null}
         {rowPropOn(mask, 'status') ? (
-        <StatusMenu boardId={boardId} value={task.statusId} blocked={blocked} overridable={manage} onPick={(s) => void pickStatus(id, s, manage)} {...req('status')}>
-          <button type="button" onClick={stop} disabled={!canEdit} className={cx(cell, 'size-6')} aria-label={t('boards.f.status')} data-testid="row-status">
-            <StatusIcon type={status?.type ?? BoardStatusType.UNSPECIFIED} color={status?.color ?? 0} icon={status?.icon} />
-          </button>
-        </StatusMenu>
+        <StatusSpansTip taskId={id}>
+          <StatusMenu boardId={boardId} value={task.statusId} blocked={blocked} overridable={manage} onPick={(s) => void pickStatus(id, s, manage)} {...statusReq}>
+            <button type="button" onClick={stop} disabled={!canEdit} className={cx(cell, 'size-6')} aria-label={t('boards.f.status')} data-testid="row-status">
+              <StatusIcon type={status?.type ?? BoardStatusType.UNSPECIFIED} color={status?.color ?? 0} icon={status?.icon} />
+            </button>
+          </StatusMenu>
+        </StatusSpansTip>
         ) : null}
         <UnreadDot id={id} />
         <span className={cx('min-w-0 flex-1 truncate mobile:line-clamp-2 mobile:whitespace-normal mobile:text-body mobile:[overflow-wrap:anywhere]', done ? 'text-muted' : 'text-fg')}>{task.title}</span>

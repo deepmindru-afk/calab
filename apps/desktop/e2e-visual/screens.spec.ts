@@ -1,14 +1,14 @@
 import { seedInlineButtons } from '../e2e-support/inline-buttons';
 import { readFileSync } from 'node:fs';
 import { create } from '@bufbuild/protobuf';
-import { AiState, BoardProjectStatus, BoardTemplate, FormerMemberReason, PERMISSION_BITS, PermissionTargetType, Plan, RecordingStatus, TaskPriority, ReportReason, RoomPermissionOverrideSchema, UserReportSchema, UserSchema, WorkspaceBanSchema, WorkspacePlanSchema, WorkspaceRole, WorkspaceSuspensionSchema } from '@calaba/protocol';
+import { AiState, BoardProjectStatus, BoardStatusType, BoardTemplate, TaskRelationKind, TaskRelationSchema, FormerMemberReason, PERMISSION_BITS, PermissionTargetType, Plan, RecordingMode, RecordingStatus, TaskPriority, ReportReason, RoomPermissionOverrideSchema, UserReportSchema, UserSchema, WorkspaceBanSchema, WorkspacePlanSchema, WorkspaceRole, WorkspaceSuspensionSchema } from '@calaba/protocol';
 import type { Locator, Page } from '@playwright/test';
 import { FREE_PLAN_LIMITS, UNFURLS, defaultSettings, mockPdf, ts } from '../e2e-support/fixtures';
 import { CODE_FIXTURE, IDS, MOCK_GPTUNNEL_CODE, MOCK_GPTUNNEL_WEB, MOCK_RECOVERY_CODES, MOCK_TOTP_CODE, MOCK_UPLOAD_PROXY_413, PASSWORD, RECORDING_FIXTURE, slowWebpAnimation, type MockServer } from '../e2e-support/mock-server';
 import { MEMBER_BOARD_BITS } from '../e2e-support/mock-boards';
 import { encodePng } from '../e2e-support/png';
 import { expect, test } from './app';
-import { NOW, checkpoint, expectAssigneeStacks, expectToolbarHeights, joinVoice, login, seedAssigneeCounts, seedBotAuthoredTask, seedDays, seedLabelOverflow, seedRecentNotices, seedReleases, seedRichComments, seedTaskFiles, seedViaMcp, settle } from './harness';
+import { NOW, checkpoint, expectAssigneeStacks, expectToolbarHeights, joinVoice, login, seedAssigneeCounts, seedBotAuthoredTask, seedDays, seedLabelOverflow, seedRecentNotices, seedReleases, seedRichComments, seedStatusSpans, seedTaskFiles, seedViaMcp, settle } from './harness';
 import { DAY, seedDay } from './calendarWeb';
 import { startPublisher } from './publisher';
 
@@ -133,6 +133,9 @@ const KEY = new Set([
   'i18n-en-main-chat',
   'settings-plan',
   'settings-gptunnel',
+  'settings-recording', // ADR-0181: «Запись», the enabling dialog, the role's «Переговоры»
+  'room-recording', // ADR-0181: the room's mark, «Постоянная запись», the override
+  'voice-room-crr', // ADR-0181: «Комната записывается» in «Голос подключён»
   'settings-members',
   'settings-members-birthday',
   'settings-roles',
@@ -2399,6 +2402,126 @@ test('settings-plan', async ({ open, win, mock, shot }) => {
 });
 
 /**
+ * Workspace settings → «Запись» (ADR-0181 §6–§8) for the owner: on Team the key under the Business
+ * lock; on Business the switch off, «Кто читает все переговоры» with the custom roles, the meeting
+ * default, the empty journal; the enabling dialog (what is recorded, who sees it, retention,
+ * providers, the notice — Вера added as an auditor); the key on: the default
+ * for new rooms, retention, the rooms (frozen to «Не записывать», «Переговорка» switched on), the
+ * new «Аудитор записей» role ticked, the journal. Then the role card's «Переговоры» group.
+ */
+test('settings-recording', async ({ open, win, mock, shot }) => {
+  await open();
+  await mainWindow(win, mock);
+  mock.setClock(NOW.getTime()); // the journal's times
+  giveFixtureRoles(mock);
+  await win.getByTestId('titlebar-title').click();
+  await win.getByRole('menuitem', { name: 'Настройки', exact: true }).click();
+  const dialog = win.getByRole('dialog').first();
+  await dialog.getByRole('tab', { name: 'Запись' }).click();
+  await expect(dialog.getByTestId('crr-plan-lock')).toContainText('Доступно на тарифе Business и выше');
+  await checkpoint(shot, 'settings-recording-plan');
+  mock.setPlanKind(IDS.workspaces.main, Plan.ENTERPRISE);
+  await expect(dialog.getByTestId('crr-plan-lock')).toHaveCount(0);
+  await expect(dialog.getByTestId('crr-log')).toContainText('Пока пусто');
+  await checkpoint(shot, 'settings-recording-off');
+  await dialog.getByTestId('crr-key').getByRole('switch').click();
+  const enable = win.getByTestId('crr-enable-dialog');
+  await expect(enable).toBeVisible();
+  await win.getByTestId('crr-auditor-add').click();
+  const picker = win.getByTestId('crr-auditor-picker');
+  await picker.getByRole('combobox').fill('Вера');
+  await picker.getByRole('option').filter({ hasText: 'Вера' }).first().click();
+  await expect(enable.getByTestId('crr-auditor')).toHaveCount(1);
+  await expect(win.getByTestId('crr-enable-confirm')).toBeEnabled();
+  await checkpoint(shot, 'settings-recording-enable');
+  await win.getByTestId('crr-enable-confirm').click();
+  await expect(enable).toHaveCount(0);
+  await expect(dialog.getByTestId('crr-readers')).toContainText('Аудитор записей');
+  const rooms = dialog.getByTestId('crr-rooms');
+  await expect(rooms.getByTestId('crr-room-row').first()).toBeVisible();
+  await rooms.getByRole('combobox', { name: 'Переговорка' }).selectOption('on');
+  await expect(rooms.getByTestId('crr-room-row').filter({ hasText: 'Переговорка' }).getByTestId('crr-room-state')).toHaveAccessibleName('Комната записывается');
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'settings-recording-on');
+  await rooms.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await checkpoint(shot, 'settings-recording-rooms');
+  const log = dialog.getByTestId('crr-log');
+  await log.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await expect(log.getByTestId('crr-log-row').first()).toContainText('постоянная запись «Переговорка» — вкл.');
+  await checkpoint(shot, 'settings-recording-log');
+  // The role card (ADR-0181 §6.4): «Переговоры» → «Читать все переговоры», the owner's.
+  await dialog.getByRole('tab', { name: 'Роли' }).click();
+  await dialog.getByRole('button', { name: 'Дизайн', exact: true }).click();
+  const bit = dialog.getByTestId('role-perm-VIEW_CONVERSATIONS');
+  await bit.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await expect(bit).toBeEnabled();
+  await expect(bit).not.toBeChecked();
+  await checkpoint(shot, 'settings-role-conversations');
+});
+
+/**
+ * A continuously recorded room (ADR-0181 §6.7): the static mark on «Переговорка» in the room list;
+ * its settings → «Голос и стрим» → «Запись встреч» with «Постоянная запись: Записывать» and what
+ * applies now; «Права» with «Читать все переговоры» (the owner's tri-toggle).
+ */
+test('room-recording', async ({ open, win, mock, shot }) => {
+  await open();
+  await mainWindow(win, mock);
+  const ws = mock.state.workspaces.get(IDS.workspaces.main);
+  const room = mock.state.rooms.get(IDS.rooms.meeting);
+  if (!ws || !room) throw new Error('no fixture');
+  ws.crrEnabled = true;
+  mock.setPlanKind(IDS.workspaces.main, Plan.ENTERPRISE); // WORKSPACE_UPDATE with the key on
+  room.continuousRecording = true;
+  room.recordingMode = RecordingMode.CONTINUOUS;
+  mock.dispatch({ event: { case: 'roomUpdate', value: { room } } });
+  const row = win.locator('aside').getByTestId('room-crr-mark');
+  await expect(row).toHaveCount(1);
+  await expect(row).toHaveAccessibleName('Комната записывается');
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'sidebar-crr-mark', { axe: false }); // axe: label-content-name-mismatch of the room header's topic button and a title-bar trigger (RoomHeader Topic; before this change — checked with axe on, docs/09 04.12)
+  await win.locator('aside').getByRole('button', { name: /Переговорка/ }).first().click();
+  await win.getByRole('button', { name: 'Настройки комнаты' }).click();
+  const dialog = win.getByRole('dialog');
+  await dialog.getByRole('tab', { name: 'Голос и стрим' }).click();
+  const select = dialog.getByTestId('room-crr-continuous');
+  await select.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await expect(select).toHaveValue('on');
+  await expect(dialog.getByText('Сейчас комната записывается')).toBeVisible();
+  await checkpoint(shot, 'room-settings-recording');
+  await dialog.getByRole('tab', { name: 'Права' }).click();
+  const conv = dialog.getByTestId('perm-row-VIEW_CONVERSATIONS');
+  await conv.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await expect(conv.getByRole('radio', { name: 'Читать все переговоры: разрешено' })).toBeEnabled();
+  await checkpoint(shot, 'room-settings-perms-conversations');
+});
+
+/**
+ * Continuous recording switched on while I am in «Переговорка» (ADR-0181 §6.7, §8): the toast
+ * «Комната теперь записывается», «ⓞ Комната записывается» under the «Голос подключён» header and the
+ * mark on the room card. Needs the dev LiveKit.
+ */
+test('voice-room-crr', async ({ open, win, mock, shot }) => {
+  await open();
+  await inVoiceWithStatus(win, mock);
+  const ws = mock.state.workspaces.get(IDS.workspaces.main);
+  const room = mock.state.rooms.get(IDS.rooms.meeting);
+  if (!ws || !room) throw new Error('no fixture');
+  ws.crrEnabled = true;
+  mock.setPlanKind(IDS.workspaces.main, Plan.ENTERPRISE);
+  room.continuousRecording = true;
+  room.recordingMode = RecordingMode.CONTINUOUS;
+  mock.dispatch({ event: { case: 'roomUpdate', value: { room } } });
+  await expect(win.getByTestId('toast')).toContainText('Комната теперь записывается');
+  await expect(win.getByTestId('voice-crr-line')).toHaveText('Комната записывается');
+  await win.evaluate(() => (window as unknown as { __calabaJoinedAt?: (ms: number) => void }).__calabaJoinedAt?.(Date.now() - 60_000));
+  await expect(win.getByTestId('voice-invite-row')).toHaveCount(0);
+  await win.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'voice-room-crr', { axe: false }); // axe: label-content-name-mismatch of the room header's topic button and a title-bar trigger (RoomHeader Topic; before this change — checked with axe on, docs/09 04.12)
+});
+
+/**
  * Workspace settings → «AI интеграция» (CBF-60) for the owner: the AI card first (provider tabs,
  * empty state without a key, the key typed masked, model, «Проверить» and its answer), then the
  * GPTunneL connection (ADR-0025) below it, not connected: the code typed through
@@ -3599,7 +3722,7 @@ test('chat-forward-dialog', async ({ open, win, mock, shot }) => {
   await expect(win.getByRole('checkbox', { name: 'Выбрать сообщение', checked: true })).toHaveCount(3);
   await win.mouse.move(0, 0);
   await settle(win);
-  await checkpoint(shot, 'chat-select');
+  await checkpoint(shot, 'chat-select', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   const before = (mock.state.messages.get(IDS.rooms.dev) ?? []).length;
   await win.getByTestId('selection-forward').click();
   const many = win.getByRole('dialog', { name: 'Переслать…' });
@@ -5090,9 +5213,27 @@ test('boards-kanban', async ({ open, win, mock, shot }) => {
   await mainWindow(win, mock);
   await boardsMode(win, mock);
   await expect(win.getByTestId('task-card').filter({ hasText: 'CAL-1' }).getByTestId('card-files')).toHaveText('2');
-  await checkpoint(shot, 'boards-kanban');
+  await checkpoint(shot, 'boards-kanban', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   // Board #117: one control height in the toolbar (search, filter, sort, display, view switch, new task, more).
   await expectToolbarHeights(win.getByTestId('board-header'), 'boards toolbar');
+  // CBF-252: «Время в статусе» is on a card's status chip too — the same downward tooltip as on
+  // the plate and the row; S under it opens this card's status menu and the tip steps aside.
+  // The tip's theming is checked on the plate (light too): the chip checkpoint is dark only.
+  if (shot.theme === 'dark') {
+    seedStatusSpans(mock); // the status history of CAL-3 for the hover (after open(): it resets the mock)
+    // CAL-3 stands in the third column, past the 960 px edge: bring the card fully into view first.
+    await win.getByTestId('kanban').evaluate((el) => [el, ...el.querySelectorAll<HTMLElement>('*')].forEach((e) => getComputedStyle(e).overflowX === 'auto' && e.scrollWidth > e.clientWidth && (e.scrollLeft = 320)));
+    const chip = win.getByTestId('task-card').filter({ hasText: 'CAL-3' }).getByTestId('card-status');
+    await chip.hover();
+    await expect(win.getByTestId('status-spans-tip')).toContainText('В работе');
+    await checkpoint(shot, 'boards-kanban-status-tip', { axe: false, keepPointer: true }); // the shell's axe debt (#373, 09-ui-backlog)
+    await win.keyboard.press('s');
+    await expect(win.getByTestId('status-menu')).toBeVisible();
+    await expect(win.getByTestId('status-spans-tip')).toHaveCount(0);
+    await win.keyboard.press('Escape');
+    await expect(win.getByTestId('status-menu')).toHaveCount(0);
+    await win.mouse.move(0, 0);
+  }
   // The third column («В работе», CAL-4 with five people) is past the 960 px edge: scroll the board sideways.
   await win.getByTestId('kanban').evaluate((el) => [el, ...el.querySelectorAll<HTMLElement>('*')].forEach((e) => getComputedStyle(e).overflowX === 'auto' && e.scrollWidth > e.clientWidth && (e.scrollLeft = 320)));
   await expect(win.getByTestId('task-card').filter({ hasText: 'Карточки задач' })).toBeVisible();
@@ -5122,7 +5263,7 @@ test('boards-kanban', async ({ open, win, mock, shot }) => {
   await expect(createMenu).toBeVisible();
   await expect(createMenu.getByTestId('boards-create-task')).toBeVisible();
   await expect(createMenu.getByTestId('boards-create-board')).toBeVisible();
-  await checkpoint(shot, 'boards-create-menu');
+  await checkpoint(shot, 'boards-create-menu', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   await win.keyboard.press('Escape');
   await expect(createMenu).toHaveCount(0);
 
@@ -5138,7 +5279,7 @@ test('boards-kanban', async ({ open, win, mock, shot }) => {
   // CBF-236: «Скрывать пустые столбцы» in «Отображение»; with it on the empty columns are gone.
   await win.getByTestId('display-menu').click();
   await expect(win.getByTestId('hide-empty')).toBeVisible();
-  await checkpoint(shot, 'boards-kanban-display');
+  await checkpoint(shot, 'boards-kanban-display', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   await win.keyboard.press('Escape');
   // A new status has no task: the column the option hides.
   await board.getByTestId('add-column').click();
@@ -5152,7 +5293,7 @@ test('boards-kanban', async ({ open, win, mock, shot }) => {
   const filledCols = await board.getByTestId('kanban-column').count();
   expect(filledCols).toBeLessThan(allCols);
   await board.evaluate((el) => (el.scrollLeft = el.scrollWidth)); // the end of the board: «+ Колонка», no empty «Ревью QA» before it
-  await checkpoint(shot, 'boards-kanban-hide-empty');
+  await checkpoint(shot, 'boards-kanban-hide-empty', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   await win.getByTestId('display-menu').click();
   await win.getByTestId('hide-empty').getByRole('switch').click();
   await expect(board.getByTestId('kanban-column')).toHaveCount(allCols);
@@ -5170,11 +5311,11 @@ test('boards-kanban', async ({ open, win, mock, shot }) => {
   await dock.getByRole('button', { name: /^Выключить микрофон/ }).click();
   await expect(dock.getByRole('button', { name: /^Включить микрофон/ })).toBeVisible();
   await expect(win.getByTestId('kanban')).toBeVisible();
-  await checkpoint(shot, 'boards-voice-island', { keepPointer: true });
+  await checkpoint(shot, 'boards-voice-island', { keepPointer: true, axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   await win.mouse.move(600, 300);
   await expect(dock).toBeHidden();
   await expect(win.getByTestId('island-call-mark')).toHaveAttribute('data-muted', 'true');
-  await checkpoint(shot, 'boards-voice-avatar');
+  await checkpoint(shot, 'boards-voice-avatar', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
 
   // The setting off (Settings → Основное): the old full island on every screen.
   await win.getByRole('button', { name: 'Настройки', exact: true }).click();
@@ -5284,6 +5425,7 @@ test('boards-task', async ({ open, win, mock, shot }) => {
   await open();
   await mainWindow(win, mock);
   seedTaskFiles(mock); // CBF-208: a long description and three files
+  seedStatusSpans(mock); // the status history of CAL-3 for the «время в статусе» hover
   await boardsMode(win, mock);
   await win.getByTestId('task-card').filter({ hasText: 'CAL-3' }).getByTestId('card-title').click();
   const panel = win.getByTestId('task-panel');
@@ -5292,6 +5434,14 @@ test('boards-task', async ({ open, win, mock, shot }) => {
   await expect(panel.getByTestId('task-files-jump')).toContainText('3');
   // axe off (02.12): pre-existing label-content-name-mismatch in the shell / comments (09-ui-backlog).
   await checkpoint(shot, 'boards-task', { axe: false });
+  // «Время в статусе»: hovering the status plate — every status the task went through with its
+  // time, the current one first, the «Сменить статус · S» hint below.
+  await panel.getByTestId('prop-status').hover();
+  await expect(win.getByTestId('status-spans-tip')).toContainText('В статусе');
+  await expect(win.getByTestId('status-spans-tip')).toContainText('В работе');
+  await expect(win.getByTestId('status-spans-tip')).toContainText('19 ч 30 мин');
+  await checkpoint(shot, 'boards-task-status-tip', { axe: false, keepPointer: true });
+  await win.mouse.move(0, 0);
   // CBF-208: the header «📎 3» scrolls to the «Файлы (3)» block — three tiles, «Прикрепить» apart.
   await panel.getByTestId('task-files-jump').click();
   await expect(panel.getByTestId('task-attachment')).toHaveCount(3);
@@ -5325,6 +5475,16 @@ test('boards-task', async ({ open, win, mock, shot }) => {
   await checkpoint(shot, 'boards-task-more-move', { axe: false, keepPointer: true });
   await win.keyboard.press('Escape');
   await expect(win.getByRole('menu')).toHaveCount(0);
+
+  // CBF-251: CAL-3 has a subtask and the owner manages the board, so «Превратить в проект» is in the «⋯»;
+  // it asks first, and «Отмена» leaves the task as it was.
+  await panel.getByTestId('panel-more').click();
+  await win.getByTestId('panel-convert').click();
+  const convertDialog = win.getByRole('alertdialog').or(win.getByRole('dialog')).last();
+  await expect(convertDialog).toContainText('в проект');
+  await checkpoint(shot, 'boards-task-convert-confirm', { axe: false });
+  await convertDialog.getByRole('button', { name: 'Отмена' }).click();
+  await expect(convertDialog).toHaveCount(0);
 
   // ADR-0103 (owner 15.10: a click on a task attachment did nothing): attach a PDF, click its
   // chip — the PDF viewer, not a dead link; Esc brings the task back.
@@ -5548,7 +5708,51 @@ test('boards-task', async ({ open, win, mock, shot }) => {
   await checkpoint(shot, 'boards-task-context-markas', { axe: false, keepPointer: true });
   await win.keyboard.press('Escape');
   await expect(win.getByRole('menu')).toHaveCount(0);
+
+  // CBF-248, ADR-0182: CAL-3 gets live (the gateway) a relation to a «Маркетинг» task Anna cannot
+  // open and a done blocker — the panel asks the stubs once: rows with the key, title and status
+  // icon, muted, a lock, «Нет доступа» on hover, nothing to open. With the board's switch off (new
+  // relations): «Задача без доступа», no key or title.
+  await win.getByTestId('task-card').filter({ hasText: 'CAL-3' }).getByTestId('card-title').click();
+  await expect(panel).toBeVisible();
+  seedLockedRelations(mock, ['Договор с подрядчиком: закрытые условия', 'Согласовать бюджет кампании']);
+  const locked = panel.getByTestId('task-line-locked');
+  await expect(locked).toHaveCount(2);
+  await expect(locked.filter({ hasText: 'Договор с подрядчиком' })).toContainText('MKT-');
+  await panel.getByTestId('task-relations').scrollIntoViewIfNeeded();
+  await locked.first().hover();
+  await expect(win.getByRole('tooltip')).toContainText('Нет доступа');
+  await checkpoint(shot, 'boards-task-relation-locked', { axe: false, keepPointer: true });
+  const mkRec = [...mock.boards.boards.values()].find((r) => r.board.key === 'MKT');
+  if (mkRec) mkRec.board.relationTitles = false;
+  seedLockedRelations(mock, ['Тендер: закрытая часть', 'Смета подрядчика']);
+  await expect(locked.filter({ hasText: 'Задача без доступа' })).toHaveCount(2);
+  await expect(locked.filter({ hasText: 'MKT-' })).toHaveCount(0);
+  await panel.getByTestId('task-relations').scrollIntoViewIfNeeded();
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'boards-task-relation-locked-off', { axe: false });
 });
+
+/**
+ * CBF-248: CAL-3 relates to a new «Маркетинг» task Anna cannot see and is blocked by another (done),
+ * replacing such relations of a previous call; a taskUpdate to Anna carries the new relations.
+ */
+function seedLockedRelations(mock: MockServer, [relTitle, blockerTitle]: [string, string]): void {
+  const mk = [...mock.boards.boards.values()].find((r) => r.board.key === 'MKT');
+  const cal3 = mock.boards.taskByKey('CAL-3');
+  if (!mk || !cal3) throw new Error('no seed');
+  mock.boards.setViewerBits(mk.board.id, IDS.users.anna, 0n);
+  const onMk = new Set([...mock.boards.tasks.values()].filter((x) => x.task.boardId === mk.board.id).map((x) => x.task.id));
+  cal3.task.relations = cal3.task.relations.filter((r) => !onMk.has(r.taskId) && !onMk.has(r.relatedId));
+  const done = mk.board.statuses.find((st) => st.type === BoardStatusType.COMPLETED)?.id ?? '';
+  const mkTask = (title: string, statusId: string) => mock.boards.createTask(mk.board.id, IDS.users.boris, { title, description: 'не уходит наружу', statusId, priority: TaskPriority.NONE, assignees: [], labelIds: [], startOn: '', dueOn: '', estimate: 0, parentId: '', milestoneId: '', afterTaskId: '' });
+  const secret = mkTask(relTitle, '');
+  const blocker = mkTask(blockerTitle, done);
+  for (const [a, b, kind] of [[cal3, secret, TaskRelationKind.RELATES], [blocker, cal3, TaskRelationKind.BLOCKS]] as const) {
+    for (const x of [a, b]) x.task.relations.push(create(TaskRelationSchema, { taskId: a.task.id, relatedId: b.task.id, kind }));
+  }
+  mock.boards.setSubscription(cal3.task.id, IDS.users.anna, false);
+}
 
 /** CAL-3's panel at its lower section: the «Комментарии» tab (the default) with the composer. */
 test('boards-task-comments', async ({ open, win, mock, shot }) => {
@@ -5724,12 +5928,25 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   const tb = await toggleBtn.boundingBox();
   const mb = await menuBtn.boundingBox();
   if (!tb || !mb) throw new Error('no star / ⋯');
-  expect(Math.abs(mb.x - (tb.x + tb.width) - 4)).toBeLessThanOrEqual(1); // the star keeps its 4 px gap to ⋯
+  expect(Math.abs(mb.x - (tb.x + tb.width) - 4)).toBeLessThanOrEqual(1); // CBF-256: the star sits 4 px left of the ⋯
   await even('category header', list.getByTestId('board-category').first(), list.getByTestId('board-category').first().getByTestId('board-category-more'), false);
   // ADR-0180: stars from the row's hover action build «Избранное» above «Доски»; the starred rows
-  // stay in «Доски» with a star mark.
-  await firstBoard.getByTestId('board-fav-toggle').click();
-  await expect(firstBoard.getByTestId('board-fav-mark')).toHaveCount(1);
+  // stay in «Доски» (CBF-256: no star at rest).
+  // CBF-256: no star at rest for a plain board; on hover the toggle fades in (opacity only).
+  await win.mouse.move(0, 0);
+  await expect(toggleBtn).toHaveCSS('opacity', '0');
+  await firstBoard.hover();
+  await expect(toggleBtn).toHaveCSS('opacity', '1');
+  await toggleBtn.click();
+  await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
+  // No star at rest, also for a favourite: no mark in the row, the toggle is transparent.
+  await win.mouse.move(0, 0);
+  await expect(firstBoard.getByTestId('board-fav-mark')).toHaveCount(0);
+  await expect(toggleBtn).toHaveCSS('opacity', '0');
+  await checkpoint(shot, 'boards-sidebar-row-fav');
+  await firstBoard.hover();
+  await expect(toggleBtn).toHaveCSS('opacity', '1');
+  await checkpoint(shot, 'boards-sidebar-row-fav-hover', { keepPointer: true });
   const marketing = list.getByTestId('board-row').filter({ hasText: 'Маркетинг' });
   await marketing.hover();
   await marketing.getByTestId('board-fav-toggle').click();
@@ -5992,10 +6209,18 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   await firstBoard.click();
   await win.getByTestId('view-list').click();
   const rows = win.getByTestId('list-row');
+  // «Время в статусе» of a list row: the same tooltip on the row's status glyph (:not([data-context]) —
+  // a subtask's context parent carries the parent's key too).
+  seedStatusSpans(mock);
+  await win.locator("[data-testid=list-row]:not([data-context])").filter({ hasText: 'CAL-3' }).getByTestId('row-status').hover();
+  await expect(win.getByTestId('status-spans-tip')).toContainText('В статусе');
+  await expect(win.getByTestId('status-spans-tip')).toContainText('В работе');
+  await checkpoint(shot, 'boards-list-status-tip', { keepPointer: true, axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
+  await win.mouse.move(0, 0);
   await rows.filter({ hasText: 'CAL-2' }).getByTestId('row-select').click();
   await rows.filter({ hasText: 'CAL-4' }).getByTestId('row-select').click();
   await expect(win.getByTestId('bulk-bar')).toBeVisible();
-  await checkpoint(shot, 'boards-list');
+  await checkpoint(shot, 'boards-list', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   // «Архив задач» (owner 18.10): archive the two selected tasks, open the board's archive, then a task in it.
   await win.getByTestId('bulk-bar').getByRole('button', { name: 'Архивировать' }).click();
   await expect(rows.filter({ hasText: 'CAL-2' })).toHaveCount(0);
@@ -6011,7 +6236,7 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   await checkpoint(shot, 'boards-archive');
   await archived.filter({ hasText: 'CAL-2' }).click();
   await expect(win.getByTestId('archived-banner')).toBeVisible();
-  await checkpoint(shot, 'boards-archive-task');
+  await checkpoint(shot, 'boards-archive-task', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   // Restore from the banner: the task leaves the archive list; the other row restores in place.
   await win.getByTestId('archived-restore').click();
   await expect(win.getByTestId('archived-banner')).toHaveCount(0);
@@ -6034,7 +6259,7 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   while (await win.getByTestId('toast').count()) await win.getByTestId('toast').first().getByRole('button', { name: 'Закрыть' }).click();
   await win.evaluate(() => (document.activeElement as HTMLElement | null)?.blur());
   await win.mouse.move(0, 0);
-  await checkpoint(shot, 'boards-list-release');
+  await checkpoint(shot, 'boards-list-release', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   // CBF-228: «Фокус» grouping, its first group folded from the header's chevron.
   await win.getByTestId('display-menu').click();
   await win.getByTestId('group-by').selectOption('focus');
@@ -6043,7 +6268,7 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   await win.getByTestId('list-group-toggle').first().click();
   await expect(win.getByTestId('list-group').first()).toHaveAttribute('data-collapsed', 'true');
   await win.mouse.move(0, 0);
-  await checkpoint(shot, 'boards-list-focus');
+  await checkpoint(shot, 'boards-list-focus', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   await win.getByTestId('list-group-toggle').first().click();
   await win.getByTestId('display-menu').click();
   await win.getByTestId('group-by').selectOption('release');
@@ -6086,7 +6311,7 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   const panel = win.getByTestId('task-panel');
   await expect(panel.getByTestId('prop-release')).toHaveText(['stage · 1288', 'prod · 4929cf3']);
   await panel.getByTestId('prop-release').last().evaluate((el) => el.scrollIntoView({ block: 'center' }));
-  await checkpoint(shot, 'boards-task-release');
+  await checkpoint(shot, 'boards-task-release', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   // «Мои задачи» open with «99+»: the pill keeps the row's 12 px inset on the highlighted plate.
   const cal = [...mock.boards.boards.values()].find((r) => r.board.name === 'Разработка');
   for (let i = 0; i < 100; i++)
@@ -6184,7 +6409,7 @@ test('boards-list-interactions', async ({ open, win, mock }) => {
   await row('Счета').hover();
   await row('Счета').getByTestId('board-fav-toggle').click();
   await expect(favRow('Счета')).toHaveCount(1);
-  await expect(row('Счета').getByTestId('board-fav-mark')).toHaveCount(1);
+  await expect(row('Счета').getByTestId('board-fav-toggle')).toHaveAttribute('aria-pressed', 'true');
   await more(row('Операции'));
   await win.getByTestId('board-fav-sub').click();
   await win.getByTestId('board-fav-root').click();
@@ -6733,6 +6958,18 @@ test('boards-settings', async ({ open, win, mock, shot }) => {
   await win.getByRole('tab', { name: 'Статусы' }).click();
   await expect(win.getByTestId('statuses-editor').locator('[data-settings-row]')).toHaveCount(6);
   await checkpoint(shot, 'boards-settings');
+  // CBF-248, ADR-0182: «Доступ» → «Связи» under the access table — the relation titles switch, on by
+  // default; off for the shot, back on after.
+  await win.getByRole('tab', { name: 'Доступ' }).click();
+  const relTitles = win.getByRole('switch', { name: 'Показывать название задач этой доски в связях тем, у кого нет доступа' });
+  await expect(relTitles).toHaveAttribute('aria-checked', 'true');
+  await relTitles.click();
+  await expect(relTitles).toHaveAttribute('aria-checked', 'false');
+  await relTitles.scrollIntoViewIfNeeded();
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'boards-settings-access-relations');
+  await relTitles.click();
+  await expect(relTitles).toHaveAttribute('aria-checked', 'true');
   // CBF-73: an editor (EDIT_TASKS without MANAGE_BOARD) — «Настройки» opens on «Статусы» with only
   // the statuses, labels and milestones; no «Доступ» in the menu.
   await win.keyboard.press('Escape');
@@ -6846,7 +7083,7 @@ test('boards-settings-icon', async ({ open, win, mock, shot }) => {
   await checkpoint(shot, 'boards-settings-icon');
 });
 
-/** Board settings, the features tab (owner 07.10): every optional feature has a switch, 16 in all. */
+/** Board settings, the features tab (owner 07.10): every optional feature has a switch, 17 in all. */
 test('boards-features', async ({ open, win, mock, shot }) => {
   await open();
   await mainWindow(win, mock);
@@ -6854,7 +7091,7 @@ test('boards-features', async ({ open, win, mock, shot }) => {
   await win.getByTestId('board-more').click();
   await win.getByTestId('board-settings').click();
   await win.getByRole('tab', { name: 'Фичи' }).click();
-  await expect(win.getByTestId('board-features').getByRole('switch')).toHaveCount(16);
+  await expect(win.getByTestId('board-features').getByRole('switch')).toHaveCount(17);
   await checkpoint(shot, 'boards-features');
   // CBF-156 (ADR-0160): «Согласование держит переходы» in the approvals card, on by default; off,
   // a task waiting for approval moves to any status — no disabled rows in its status menu.

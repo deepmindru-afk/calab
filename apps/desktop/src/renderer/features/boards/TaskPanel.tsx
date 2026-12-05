@@ -1,5 +1,6 @@
+import { confirmAction } from '../../components/Confirm';
 import * as Dropdown from '../../components/radix/dropdown-menu';
-import { BoardFeature, MessageKind, Permission, TaskPriority, TaskRelationKind, WorkspaceRole, taskRoomPermissions, type Board, type FileMeta, type Room, type Task, BoardStatusType } from '@calaba/protocol';
+import { BoardFeature, MessageKind, Permission, TaskPriority, TaskRelationKind, WorkspaceRole, taskRoomPermissions, type Board, type FileMeta, type Room, type Task, type LockedTask, BoardStatusType } from '@calaba/protocol';
 import {
   Archive,
   ArchiveRestore,
@@ -10,10 +11,12 @@ import {
   CopyPlus,
   Crown,
   Ellipsis,
+  FolderKanban,
   FolderInput,
   GitFork,
   Link2,
   Loader2,
+  Lock,
   Paperclip,
   Plus,
   UserRound,
@@ -38,6 +41,7 @@ import { useChatView } from '../chat/chatView';
 import { subscribeRooms } from '../../services/gateway';
 import {
   archiveTask,
+  convertTaskToProject,
   copyTaskLink,
   createTask,
   duplicateTask,
@@ -73,6 +77,7 @@ import { menuBox, menuItem, menuSeparator } from '../shell/menu';
 import { DRAG_USER, dragKind } from '../calendar/dragState';
 import { featureOn, type Disabled } from '../../lib/boards/features';
 import { checkboxStatus, sortSubtasks, SUBTASK_SORTS, type SubtaskSort } from '../../lib/boards/subtaskRows';
+import { relationRows, removeArgs, type RelationGroup } from '../../lib/boards/relations';
 import { useLinkChoices } from './MarkAsMenu';
 import { ApprovalsSection } from './Approvals';
 import { WatchersSection } from './Watchers';
@@ -93,11 +98,13 @@ import { MilestoneDiamond, TaskMilestones } from './TaskMilestones';
 import { TaskHistory } from './TaskHistory';
 import { LabelsOverflow } from './LabelsOverflow';
 import { AssigneeMenu, ChoiceMenu, DateMenu, EstimateMenu, LabelMenu, MemberAvatar, MilestoneMenu, PriorityMenu, ProjectMenu, StatusMenu, estimateLabel, useToday, type Choice } from './menus';
+import { StatusSpansTip } from './StatusSpansTip';
 import { ProjectIcon } from './ProjectIcon';
 import { taskChoices } from './taskChoices';
-import { doneType, editLockKey, hasBit, mayArchiveTask, mayEditTask, mayRestoreTask, CREATE_TASKS, MANAGE_BOARD } from './model';
-import { useDisabledFeatures, useEstimateScale } from './useBoardView';
+import { doneType, editLockKey, hasBit, mayArchiveTask, mayConvertToProject, mayEditTask, mayRestoreTask, CREATE_TASKS, MANAGE_BOARD } from './model';
+import { useDisabledFeatures, useEstimateScale, useFeatureOn } from './useBoardView';
 import { useBoardScoped, useTaskPerms } from './useTaskPerms';
+import { auxOpenProps, taskPath, useTaskAux } from '../../lib/newTab';
 import { fittingFiles } from '../../services/uploadLimit';
 import { PRIORITY_LABEL, PriorityIcon, StatusIcon, formatDue, isOverdue } from './visuals';
 
@@ -219,7 +226,7 @@ function PanelHeader({ task, boardName, perms, scoped, onClose }: { task: Task; 
       {parent ? (
         <>
           <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden />
-          <button type="button" onClick={() => useBoardsUi.getState().openTask(parent.id)} className="shrink-0 rounded-[var(--radius-icon)] px-1 text-caption tabular-nums text-muted hover:bg-hover hover:text-fg mobile:tap-h" data-testid="panel-crumb-parent">
+          <button type="button" onClick={() => useBoardsUi.getState().openTask(parent.id)} {...auxOpenProps(taskPath(parent.key))} className="shrink-0 rounded-[var(--radius-icon)] px-1 text-caption tabular-nums text-muted hover:bg-hover hover:text-fg mobile:tap-h" data-testid="panel-crumb-parent">
             {parent.key}
           </button>
         </>
@@ -284,6 +291,11 @@ export const ArchivedBanner = memo(function ArchivedBanner({ task }: { task: Tas
   );
 });
 
+/** «Превратить в проект»: asks first (the task is archived, the subtasks leave it), then converts. */
+async function convert(task: Task): Promise<void> {
+  if (await confirmAction(t('projects.convertTitle', { title: task.title }), t('projects.convertText'), t('projects.convert'), 'primary')) await convertTaskToProject(task.id);
+}
+
 /** The task's «⋯»: duplicate, move to a board, archive. */
 export function TaskMoreMenu({ task, perms, scoped }: { task: Task; perms: bigint | undefined; scoped: boolean }): ReactNode {
   const boards = useMoveTargets(task);
@@ -291,10 +303,11 @@ export function TaskMoreMenu({ task, perms, scoped }: { task: Task; perms: bigin
   const canDuplicate = hasBit(perms, CREATE_TASKS) && !scoped;
   const canMove = boards.length > 0 && !scoped && hasBit(perms, MANAGE_BOARD);
   const canArchive = mayArchiveTask(task, perms, me);
+  const canConvert = mayConvertToProject(task, perms, useFeatureOn(task.boardId, BoardFeature.PROJECTS)) && !scoped;
   // An archived task is read-only: «Восстановить» (the banner) is its one action. With no action
   // allowed (a card-only viewer on someone else's task, CBF-207) there is no «⋯» at all, not an
   // empty menu.
-  if (task.archivedAt || !(canDuplicate || canMove || canArchive)) return null;
+  if (task.archivedAt || !(canDuplicate || canMove || canConvert || canArchive)) return null;
   return (
     <Dropdown.Root modal={false}>
       <Dropdown.Trigger asChild>
@@ -328,9 +341,14 @@ export function TaskMoreMenu({ task, perms, scoped }: { task: Task; perms: bigin
               </Dropdown.Portal>
             </Dropdown.Sub>
           ) : null}
+          {canConvert ? (
+            <Dropdown.Item className={menuItem} onSelect={() => void convert(task)} data-testid="panel-convert">
+              <FolderKanban className="size-4" aria-hidden /> {t('projects.convert')}
+            </Dropdown.Item>
+          ) : null}
           {canArchive ? (
             <>
-              {canDuplicate || canMove ? <Dropdown.Separator className={menuSeparator} /> : null}
+              {canDuplicate || canMove || canConvert ? <Dropdown.Separator className={menuSeparator} /> : null}
               <Dropdown.Item className={cx(menuItem, 'text-danger-text')} onSelect={() => void archiveTask(task.id)} data-testid="panel-archive">
                 <Archive className="size-4" aria-hidden /> {t('boards.archive')}
               </Dropdown.Item>
@@ -781,15 +799,20 @@ export function Properties({ task, canEdit, perms, scoped, disabled, bare = fals
   const mine = useMemo(() => (labels ?? []).filter((l) => labelIds.includes(l.id)), [labels, labelIds]);
   const menu = useBoardsUi((s) => (s.menu?.taskId === task.id ? s.menu.kind : null));
   const req = (k: string): { open?: boolean; onOpenChange?: (v: boolean) => void } => (menu === k ? { open: true, onOpenChange: (v) => !v && useBoardsUi.getState().closeMenu() } : {});
+  // The status menu is store-driven on a click too (CBF-252): the «время в статусе» tip steps
+  // aside for it, and the click and the S hotkey share one path.
+  const statusReq = { open: menu === 'status', onOpenChange: (v: boolean) => (v ? useBoardsUi.getState().openMenu(task.id, 'status') : useBoardsUi.getState().closeMenu()) };
   return (
     <section className={cx('flex flex-col gap-0.5', !bare && 'rounded-[var(--radius-card)] border border-line p-2')} aria-label={t('boards.properties')} data-testid="task-properties">
       {task.createdBy ? <AuthorProp task={task} /> : null}
       <Prop label={t('boards.f.status')}>
-        <StatusMenu boardId={task.boardId} value={task.statusId} blocked={blocked} blockedNote={blockedNote} overridable={manage} onPick={(s) => void pickStatus(task.id, s, manage)} {...req('status')}>
-          <button type="button" disabled={!canEdit} className={valueBtn} data-testid="prop-status">
-            <StatusIcon type={status?.type ?? BoardStatusType.UNSPECIFIED} color={status?.color ?? 0} icon={status?.icon} /> <span className="truncate">{status?.name ?? ''}</span>
-          </button>
-        </StatusMenu>
+        <StatusSpansTip taskId={task.id}>
+          <StatusMenu boardId={task.boardId} value={task.statusId} blocked={blocked} blockedNote={blockedNote} overridable={manage} onPick={(s) => void pickStatus(task.id, s, manage)} {...statusReq}>
+            <button type="button" disabled={!canEdit} className={valueBtn} data-testid="prop-status">
+              <StatusIcon type={status?.type ?? BoardStatusType.UNSPECIFIED} color={status?.color ?? 0} icon={status?.icon} /> <span className="truncate">{status?.name ?? ''}</span>
+            </button>
+          </StatusMenu>
+        </StatusSpansTip>
       </Prop>
       {on(BoardFeature.PRIORITY) ? (
         <Prop label={t('boards.f.priority')}>
@@ -890,7 +913,7 @@ export function Properties({ task, canEdit, perms, scoped, disabled, bare = fals
             </button>
           </ParentMenu>
           {parent ? (
-            <button type="button" onClick={() => useBoardsUi.getState().openTask(parent.id)} className="text-caption text-accent-text hover:underline">
+            <button type="button" onClick={() => useBoardsUi.getState().openTask(parent.id)} {...auxOpenProps(taskPath(parent.key))} className="text-caption text-accent-text hover:underline">
               {t('boards.open')}
             </button>
           ) : null}
@@ -1111,11 +1134,13 @@ const AssigneeRow = memo(function AssigneeRow({ task, userId, lead, note, canEdi
 export const SubtaskOfLine = memo(function SubtaskOfLine({ task }: { task: Task }): ReactNode {
   const parent = useBoards((s) => (task.parentId ? s.tasks[task.parentId] : undefined));
   const status = useBoards((s) => (parent ? s.boards[parent.boardId]?.statuses.find((st) => st.id === parent.statusId) : undefined));
+  const aux = useTaskAux(parent?.key);
   if (!parent) return null;
   return (
     <button
       type="button"
       onClick={() => useBoardsUi.getState().openTask(parent.id)}
+      {...aux}
       className="-mx-1 flex max-w-full min-w-0 items-center gap-1.5 self-start rounded-[var(--radius-row)] px-1 py-0.5 text-control text-muted hover:bg-hover hover:text-fg"
       data-testid="subtask-of"
     >
@@ -1135,9 +1160,10 @@ export const SubtaskOfLine = memo(function SubtaskOfLine({ task }: { task: Task 
 function TaskLine({ id }: { id: string }): ReactNode {
   const x = useBoards((s) => s.tasks[id]);
   const status = useBoards((s) => (x ? s.boards[x.boardId]?.statuses.find((st) => st.id === x.statusId) : undefined));
+  const aux = useTaskAux(x?.key);
   if (!x) return null;
   return (
-    <button type="button" onClick={() => useBoardsUi.getState().openTask(id)} className="flex h-8 w-full min-w-0 items-center gap-2 rounded-[var(--radius-row)] px-2 text-left text-control hover:bg-hover" data-testid="task-line">
+    <button type="button" onClick={() => useBoardsUi.getState().openTask(id)} {...aux} className="flex h-8 w-full min-w-0 items-center gap-2 rounded-[var(--radius-row)] px-2 text-left text-control hover:bg-hover" data-testid="task-line">
       <StatusIcon type={status?.type ?? BoardStatusType.UNSPECIFIED} color={status?.color ?? 0} icon={status?.icon} />
       <span className="shrink-0 text-caption tabular-nums text-muted">{x.key}</span>
       <span className={cx('min-w-0 flex-1 truncate', doneType(status?.type) && 'text-muted line-through')}>{x.title}</span>
@@ -1169,6 +1195,7 @@ const SubtaskRow = memo(function SubtaskRow({ id, canEdit, showDone, depth = 0, 
   const status = useBoards((s) => (x ? s.boards[x.boardId]?.statuses.find((st) => st.id === x.statusId) : undefined));
   const kids = useTaskDetails((s) => s.byTask[id]?.subtasks ?? null);
   const [openKids, setOpenKids] = useState(false);
+  const aux = useTaskAux(x?.key);
   useEffect(() => {
     // Unfolding fetches the row's own detail once; `loadTask` fills subtasks of the child.
     if (openKids && !kids && x?.subtaskCount) void loadTask(id);
@@ -1236,7 +1263,7 @@ const SubtaskRow = memo(function SubtaskRow({ id, canEdit, showDone, depth = 0, 
           </button>
         ) : null}
       </span>
-      <button type="button" onClick={open} className="flex min-w-0 flex-1 items-center gap-2 text-left" data-testid="subtask-open">
+      <button type="button" onClick={open} {...aux} className="flex min-w-0 flex-1 items-center gap-2 text-left" data-testid="subtask-open">
         <span className="shrink-0 text-caption tabular-nums text-muted">{x.key}</span>
         <span className={cx('min-w-0 flex-1 truncate text-control', done && 'text-muted line-through')}>{x.title}</span>
       </button>
@@ -1408,44 +1435,87 @@ export function Subtasks({ task, ids, canCreate, canEdit }: { task: Task; ids: s
   );
 }
 
-const REL_GROUPS: ReadonlyArray<{ key: 'blocks' | 'blocked' | 'relates' | 'duplicates'; label: 'boards.rel.blocks' | 'boards.rel.blocked' | 'boards.rel.relates' | 'boards.rel.duplicates' }> = [
+const NO_LOCKED: Readonly<Record<string, LockedTask>> = {};
+/** `${taskId}:${otherId}` whose stub was already asked for (Relations). */
+const askedStubs = new Set<string>();
+
+const REL_GROUPS: ReadonlyArray<{ key: RelationGroup; label: 'boards.rel.blocks' | 'boards.rel.blocked' | 'boards.rel.relates' | 'boards.rel.duplicates' }> = [
   { key: 'blocks', label: 'boards.rel.blocks' },
   { key: 'blocked', label: 'boards.rel.blocked' },
   { key: 'relates', label: 'boards.rel.relates' },
   { key: 'duplicates', label: 'boards.rel.duplicates' },
 ];
 
+/**
+ * A related task I cannot open (CBF-248, ADR-0182): the key, title and status icon its board
+ * shares, or «Задача без доступа» when it shares nothing. Muted, a lock, «Нет доступа» on hover;
+ * not a button or a link — no open, no preview, no middle-click (lib/newTab.ts).
+ */
+const LockedLine = memo(function LockedLine({ stub }: { stub: LockedTask | undefined }): ReactNode {
+  return (
+    <Tip label={t('boards.rel.noAccess')}>
+      <div tabIndex={0} aria-disabled className="flex h-8 w-full min-w-0 cursor-default items-center gap-2 rounded-[var(--radius-row)] px-2 text-control text-muted outline-none focus-visible:ring-2 focus-visible:ring-accent" data-testid="task-line-locked">
+        {stub ? (
+          <>
+            <span className="opacity-60">
+              <StatusIcon type={stub.statusType} color={stub.statusColor} icon={stub.statusIcon} />
+            </span>
+            <span className="shrink-0 text-caption tabular-nums text-faint">{stub.key}</span>
+            <span className={cx('min-w-0 flex-1 truncate', doneType(stub.statusType) && 'line-through')}>{stub.title}</span>
+          </>
+        ) : (
+          <span className="min-w-0 flex-1 truncate italic">{t('boards.rel.lockedTask')}</span>
+        )}
+        <Lock className="size-3.5 shrink-0 text-faint" aria-hidden />
+        <span className="sr-only">{t('boards.rel.noAccess')}</span>
+      </div>
+    </Tip>
+  );
+});
+
 export function Relations({ task, canEdit }: { task: Task; ids: string[]; canEdit: boolean }): ReactNode {
   const [kind, setKind] = useState<TaskRelationKind | null>(null);
   const { choices, loading, onInput } = useLinkChoices(task, kind !== null);
-  const groups = useMemo(() => {
-    const g: Record<string, Array<{ other: string; kind: TaskRelationKind }>> = { blocks: [], blocked: [], relates: [], duplicates: [] };
-    for (const r of task.relations) {
-      const other = r.taskId === task.id ? r.relatedId : r.taskId;
-      const key = r.kind === TaskRelationKind.BLOCKS ? (r.taskId === task.id ? 'blocks' : 'blocked') : r.kind === TaskRelationKind.RELATES ? 'relates' : 'duplicates';
-      g[key]?.push({ other, kind: r.kind });
-    }
-    return g;
-  }, [task.relations, task.id]);
+  const locked = useTaskDetails((s) => s.byTask[task.id]?.locked ?? NO_LOCKED);
+  const loaded = useTaskDetails((s) => !!s.byTask[task.id]?.loaded);
+  // Which other sides are in the store, as a joined string: a primitive selector (CLAUDE.md).
+  const knownKey = useBoards((s) => task.relations.map((r) => (r.taskId === task.id ? r.relatedId : r.taskId)).filter((id) => !!s.tasks[id]).join(','));
+  const groups = useMemo(() => relationRows(task, new Set(knownKey ? knownKey.split(',') : []), locked, loaded), [task, knownKey, locked, loaded]);
+  // A relation that came live (gateway) to a task I cannot open has no stub yet: the full answer
+  // brings it — asked once per side, so a board that hides titles does not loop.
+  const resolved = useTaskDetails((s) => s.byTask[task.id]?.resolved ?? '');
+  const bare = useMemo(() => {
+    const done = new Set(resolved.split(','));
+    return REL_GROUPS.flatMap((g) => groups[g.key].filter((r) => r.view === 'locked' && !r.stub && !done.has(r.other)).map((r) => r.other)).join(',');
+  }, [groups, resolved]);
+  useEffect(() => {
+    if (!bare) return;
+    const fresh = bare.split(',').filter((o) => !askedStubs.has(`${task.id}:${o}`));
+    if (!fresh.length) return;
+    for (const o of fresh) askedStubs.add(`${task.id}:${o}`);
+    void loadTask(task.id);
+  }, [bare, task.id]);
   const any = task.relations.length > 0;
   return (
     <section className="flex flex-col gap-0.5" aria-label={t('boards.relations')} data-testid="task-relations">
       {any ? <h3 className="pb-1 text-caption font-semibold text-muted">{t('boards.relations')}</h3> : null}
       {REL_GROUPS.map((g) =>
-        groups[g.key]?.length ? (
+        groups[g.key].length ? (
           <div key={g.key} className="flex flex-col">
             <span className="px-2 text-micro font-semibold uppercase tracking-[0.04em] text-faint">{t(g.label)}</span>
-            {groups[g.key]?.map((r) => (
+            {groups[g.key].map((r) => (
               <div key={r.other} className="group/rel flex items-center">
-                <div className="min-w-0 flex-1">
-                  <TaskLine id={r.other} />
-                </div>
+                <div className="min-w-0 flex-1">{r.view === 'open' ? <TaskLine id={r.other} /> : <LockedLine stub={r.stub} />}</div>
                 {canEdit ? (
                   <button
                     type="button"
                     aria-label={t('boards.removeRelation')}
-                    onClick={() => (g.key === 'blocked' ? void setRelation(r.other, task.id, r.kind, false) : void setRelation(task.id, r.other, r.kind, false))}
-                    className="grid size-6 place-items-center rounded-full text-muted opacity-0 hover:bg-hover hover:text-fg group-hover/rel:opacity-100"
+                    onClick={() => {
+                      const [a, b] = removeArgs(task, g.key, r);
+                      void setRelation(a, b, r.kind, false);
+                    }}
+                    className="grid size-6 place-items-center rounded-full text-muted opacity-0 hover:bg-hover hover:text-fg focus-visible:opacity-100 group-hover/rel:opacity-100"
+                    data-testid="relation-remove"
                   >
                     <X className="size-3.5" aria-hidden />
                   </button>

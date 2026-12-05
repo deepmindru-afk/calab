@@ -11,12 +11,15 @@ import { zhMusic } from './music';
 import { zhMedia } from './media';
 import { zhMail } from './mail';
 import { zhRecording } from './recording';
+import { zhConversations } from './conversations';
 import { zhAnnot } from './annot';
+import { zhStreamQuality } from './streamQuality';
 import { zhPeople } from './people';
 import { zhFormer } from './former';
 import { zhAccount } from './account';
 import { zhTwoFactor } from './twoFactor';
 import { zhPrivacy } from './privacy';
+import { zhCrr } from './crr';
 import { zhModeration } from './moderation';
 import { zhReport } from './report';
 import { zhPicker } from './picker';
@@ -99,11 +102,14 @@ export const zhCN: Dict = {
   ...zhAccount,
   ...zhTwoFactor,
   ...zhPrivacy,
+  ...zhCrr,
   ...zhModeration,
   ...zhReport,
   ...zhMail,
   ...zhRecording,
+  ...zhConversations,
   ...zhAnnot,
+  ...zhStreamQuality,
   ...zhPicker,
   ...zhRoles,
   ...zhCalendar,

@@ -121,6 +121,18 @@ export function planHasAI(p: WorkspacePlan | undefined): boolean {
   return p.limits ? p.limits.ai : p.plan === Plan.ENTERPRISE;
 }
 
+/**
+ * Does the plan include continuous room recording (ADR-0181, mode A: Business only)?
+ * PlanLimits.continuousRecording, a positive flag like ai; expired = Free = no. No plan (an older
+ * server): the server decides. A hint only: switching the workspace key on is 409
+ * CRR_NOT_AVAILABLE anyway (also when the deployment has it off).
+ */
+export function planHasCRR(p: WorkspacePlan | undefined): boolean {
+  if (!p) return true;
+  if (p.expired) return false;
+  return p.limits ? p.limits.continuousRecording : p.plan === Plan.ENTERPRISE;
+}
+
 /** The stored plan (UNSPECIFIED reads as FREE: the server's default when none was ever set). */
 export const planKind = (p: WorkspacePlan | undefined): Plan => (!p || p.plan === Plan.UNSPECIFIED ? Plan.FREE : p.plan);
 
@@ -314,6 +326,8 @@ export interface LimitsForm {
   corporateIdentity: boolean;
   /** CBF-69: the AI features; set by the plan kind, editable on a custom plan only. */
   ai: boolean;
+  /** ADR-0181: continuous room recording; set by the plan kind like `ai` (no field in the form yet). */
+  continuousRecording: boolean;
 }
 
 /**
@@ -351,6 +365,7 @@ export function limitsFormFrom(plan: Plan, limits: PlanLimits | undefined): Limi
     automationsDisabled: src ? src.automationsDisabled : CUSTOM_DEFAULT_FLAGS.automationsDisabled,
     corporateIdentity: src ? src.corporateIdentity : CUSTOM_DEFAULT_FLAGS.corporateIdentity,
     ai: src ? src.ai : CUSTOM_DEFAULT_FLAGS.ai,
+    continuousRecording: src ? src.continuousRecording : CUSTOM_DEFAULT_FLAGS.continuousRecording,
   };
 }
 
@@ -368,6 +383,7 @@ export const CUSTOM_DEFAULT_FLAGS = {
   automationsDisabled: false,
   corporateIdentity: false,
   ai: false,
+  continuousRecording: false,
 } as const;
 
 /** Upper bounds of the numeric fields (sanity, the server validates too). */
@@ -423,6 +439,8 @@ export interface PlanLimitsInit {
   corporateIdentity: boolean;
   /** CBF-69: the AI features; set by the plan kind, editable on a custom plan only. */
   ai: boolean;
+  /** ADR-0181: continuous room recording; set by the plan kind like `ai` (no field in the form yet). */
+  continuousRecording: boolean;
 }
 
 /**
@@ -466,6 +484,7 @@ export function limitsFromForm(f: LimitsForm): { limits: PlanLimitsInit } | { er
       automationsDisabled: f.automationsDisabled,
       corporateIdentity: f.corporateIdentity,
       ai: f.ai,
+      continuousRecording: f.continuousRecording,
     },
   };
 }

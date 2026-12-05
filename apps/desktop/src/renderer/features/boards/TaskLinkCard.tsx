@@ -5,11 +5,12 @@ import { memo, useMemo, type MouseEvent, type ReactNode } from 'react';
 import { cx } from '../../components/ui';
 import { t } from '../../i18n';
 import { linkCard } from '../../lib/boards/card';
+import { leaveToBrowser } from '../../lib/newTab';
 import { openBoardLink } from '../../services/boards';
 import { openTaskOrTab } from '../../services/taskTab';
 import { useBoards } from '../../stores/boards';
 import { MemberAvatar, useToday } from './menus';
-import { StatusIcon, colorCss, formatDue, isOverdue } from './visuals';
+import { StatusIcon, formatDue, isOverdue, statusColor } from './visuals';
 import { asEnum } from '../../lib/enums';
 
 /**
@@ -27,6 +28,7 @@ export const TaskLinkCard = memo(function TaskLinkCard({ res, href }: { res: Unf
   const today = useToday();
   if (!card) return null;
   const open = (e: MouseEvent): void => {
+    if (leaveToBrowser(e)) return;
     e.preventDefault();
     if (card.kind === 'task') openTaskOrTab({ id: card.id, workspaceId: card.workspaceId, boardId: card.boardId }, e);
     else openBoardLink('board', card.id);
@@ -46,7 +48,7 @@ export const TaskLinkCard = memo(function TaskLinkCard({ res, href }: { res: Unf
   }
   const overdue = isOverdue(card.dueOn, today, card.done);
   return (
-    <a href={href} onClick={open} className={box} style={{ borderLeftColor: colorCss(card.statusColor) }} data-testid="task-link-card">
+    <a href={href} onClick={open} className={box} style={{ borderLeftColor: statusColor(asEnum(BoardStatusType, card.statusType), card.statusColor) }} data-testid="task-link-card">
       <span className="flex min-w-0 items-start gap-1.5">
         <StatusIcon type={asEnum(BoardStatusType, card.statusType)} color={card.statusColor} icon={card.statusIcon} className="mt-[3px]" />
         <span className="line-clamp-2 min-w-0 text-body font-semibold leading-5 text-fg">
