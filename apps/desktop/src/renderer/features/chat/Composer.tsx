@@ -7,7 +7,7 @@ import { asBlock, htmlTableToMarkdown } from '../../lib/markdown/table';
 import { t } from '../../i18n';
 import { fmt } from '../../lib/format';
 import { MENTION_EVENT, takeMention, type MentionRequest } from './mentionRequest';
-import { type MentionCandidate, applyMention, exactNames, filterCandidates, filterSpecial, fromWire, mentionQuery, toWire } from '../../lib/mentions';
+import { type MentionCandidate, applyMention, exactNames, exactRoleNames, filterCandidates, filterSpecial, fromWire, mentionQuery, toWire } from '../../lib/mentions';
 import { can } from '../../lib/permissions';
 import { systemPreview } from '../../lib/recording';
 import { autoFocusAllowed, useMobile } from '../../lib/mobile';
@@ -16,6 +16,9 @@ import { messageById, useMessages } from '../../stores/messages';
 import { myUserId, useSession } from '../../stores/session';
 import { useUi } from '../../stores/ui';
 import { useDms } from '../../stores/dms';
+import { useBoards } from '../../stores/boards';
+import { TASK_MENTION_CAP, groupMentionCandidates, taskParticipantIds } from '../../lib/boards/taskParticipants';
+import { roleName } from '../people/MemberBits';
 import { sendSticker } from '../../services/stickers';
 import type { StickerPlace } from '../../lib/stickers';
 import { memberName, useWorkspaces } from '../../stores/workspaces';
@@ -50,6 +53,8 @@ function rankOutsidersLast(list: MentionCandidate[], outsiders: ReadonlyMap<stri
 }
 
 const NO_MENTIONS: ReadonlyMap<string, string> = new Map();
+/** Roles in the @ list at most (ADR-0188): a short tail after the people. */
+const ROLE_MENTION_CAP = 4;
 
 export function toOutgoing(f: File): OutgoingFile {
   const name = f.name || `image-${new Date().toISOString().replace(/[:.]/g, '-')}.png`;
@@ -112,7 +117,16 @@ export function Composer({
     if (editMsg) {
       if (draftBeforeEdit === null) setDraftBeforeEdit({ text, mentions });
       // The field shows names: `@<id>` → `@Имя` for members known here.
-      const w = fromWire(editMsg.content, (id) => (useWorkspaces.getState().byId[workspaceId]?.members[id] ? memberName(workspaceId, id) : undefined));
+      const ws = useWorkspaces.getState().byId[workspaceId];
+      const w = fromWire(
+        editMsg.content,
+        (id) => (ws?.members[id] ? memberName(workspaceId, id) : undefined),
+        // A role mention (ADR-0188) is edited by its current name; a deleted role stays a token.
+        (id) => {
+          const r = ws?.roles.find((x) => x.id === id);
+          return r ? roleName(r) : undefined;
+        },
+      );
       setText(w.text);
       setMentions(w.mentions);
     } else if (draftBeforeEdit !== null) {
@@ -131,11 +145,44 @@ export function Composer({
   const [caret, setCaret] = useState(0);
   // The popover is open (an @query under the caret): the task rooms ask the server who sees the board.
   const mentionables = useMentionables(workspaceId, room, me, mentionQuery(text, caret) !== null);
-  const mention = useMentionPicker(text, caret, (q) => [
-    ...rankOutsidersLast(filterCandidates(q.query, mentionables.candidates, mentionables.outsiders.size ? 100 : 8), mentionables.outsiders).map((c): MentionOption => ({ kind: 'member', c, guest: mentionables.guests.has(c.id), outsider: mentionables.outsiders.get(c.id), role: mentionables.roles.get(c.id)?.role, custom: mentionables.roles.get(c.id)?.custom })),
-    // @everyone / @here only with MENTION_EVERYONE in this room (guests never have it, ADR-0016).
-    ...(!can(perms, 'MENTION_EVERYONE') ? [] : filterSpecial(q.query).map((v): MentionOption => ({ kind: 'special', v }))),
-  ]);
+  const memberOption = (c: MentionCandidate, participant?: boolean): MentionOption => ({
+    kind: 'member',
+    c,
+    guest: mentionables.guests.has(c.id),
+    outsider: mentionables.outsiders.get(c.id),
+    role: mentionables.roles.get(c.id)?.role,
+    custom: mentionables.roles.get(c.id)?.custom,
+    ...(participant === undefined ? {} : { participant }),
+  });
+  const mention = useMentionPicker(text, caret, (q) => {
+    let members: MentionOption[];
+    if (room.type === RoomType.TASK) {
+      // Task comments (CBF-264): people involved in the task first. Read from the stores here, not
+      // subscribed: the list is built only while it is open.
+      const taskId = useBoards.getState().roomTask[room.id];
+      const task = taskId ? useBoards.getState().tasks[taskId] : undefined;
+      const parts = taskParticipantIds(task, useMessages.getState().rooms[room.id]?.items ?? []);
+      const ranked = filterCandidates(q.query, mentionables.candidates, mentionables.candidates.length);
+      members = groupMentionCandidates(ranked, parts, mentionables.outsiders, TASK_MENTION_CAP).map((x) => memberOption(x.c, x.participant));
+    } else {
+      members = rankOutsidersLast(filterCandidates(q.query, mentionables.candidates, mentionables.outsiders.size ? 100 : 8), mentionables.outsiders).map((c) => memberOption(c));
+    }
+    // Mentionable roles after the people (ADR-0188); none in task comments (useMentionables).
+    const roles = filterCandidates(
+      q.query,
+      mentionables.mentionRoles.map((r) => ({ id: r.role.id, name: r.name, alt: [] })),
+      ROLE_MENTION_CAP,
+    ).flatMap((c): MentionOption[] => {
+      const r = mentionables.mentionRoles.find((x) => x.role.id === c.id);
+      return r ? [{ kind: 'role', role: r.role, name: r.name, members: r.members }] : [];
+    });
+    return [
+      ...members,
+      ...roles,
+      // @everyone / @here only with MENTION_EVERYONE in this room (guests never have it, ADR-0016).
+      ...(!can(perms, 'MENTION_EVERYONE') ? [] : filterSpecial(q.query).map((v): MentionOption => ({ kind: 'special', v }))),
+    ];
+  });
   const mq = mention.query;
   const popover = mention.open;
   const syncCaret = (): void => setCaret(ref.current?.selectionStart ?? 0);
@@ -170,11 +217,14 @@ export function Composer({
 
   const pick = (o: MentionOption): void => {
     if (!mq) return;
-    const name = o.kind === 'member' ? o.c.name : o.v;
+    const name = o.kind === 'member' ? o.c.name : o.kind === 'role' ? o.name : o.v;
     const next = applyMention(text, mq.start, caret, name);
     setText(next.text);
     setCaret(next.caret);
     if (o.kind === 'member') setMentions((m) => new Map(m).set(name, o.c.id));
+    if (o.kind === 'role') setMentions((m) => new Map(m).set(name, `&${o.role.id}`));
+    // The completed @ stays closed (its query still matches the inserted name and what follows it).
+    mention.dismiss();
     // Placed right after the re-render (not in a frame callback: fast typing would land before it).
     pendingCaret.current = next.caret;
   };
@@ -208,8 +258,12 @@ export function Composer({
     if (req) applyMentionRequest(req);
   }, [room.id, applyMentionRequest]);
 
-  /** Field text → wire format: picked names and exact member names become `@<id>`. */
-  const wire = (content: string): string => toWire(content, new Map([...exactNames(mentionables.all), ...mentions]));
+  /**
+   * Field text → wire format: picked names and exact member names become `@<id>`, exact names of
+   * mentionable roles `@&<role_id>` (a member's name wins over a role's).
+   */
+  const wire = (content: string): string =>
+    toWire(content, new Map([...exactRoleNames(mentionables.mentionRoles.map((r) => ({ id: r.role.id, name: r.name })), mentionables.all), ...exactNames(mentionables.all), ...mentions]));
 
   useEffect(() => {
     if (!editTrack) return;

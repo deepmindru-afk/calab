@@ -123,6 +123,31 @@ func (b *Bound) Remark(p string) string {
 	return "(" + p + ".room_id = ANY(" + b.F() + ") OR (" + p + ".room_id = ANY(" + b.H() + ") AND " + b.heard(p) + "))"
 }
 
+// Chunk is the condition that the reader may find chunk k (crr_chunks; ADR-0186 §4): VIEW_CONVERSATIONS
+// in its room, or they heard every remark of it in a room they see — not one remark of the range
+// was spoken while they were out (the chunk is cut so that it is all or nothing, but the rule
+// checks the remarks themselves: a wrong cut or a late phrase makes the chunk unfindable, never
+// leaks it). Times (MANAGE_RECORDINGS without the bit) finds no chunks. The first EXISTS is
+// implied by the NOT EXISTS (save an empty range) and makes a stranger's chunk one probe of the
+// presence key. Goes in the same WHERE as the match: nothing is ranked before it.
+func (b *Bound) Chunk(k string) string {
+	return "(" + k + ".room_id = ANY(" + b.F() + ") OR (" + k + ".room_id = ANY(" + b.H() + ")" +
+		" AND EXISTS (SELECT 1 FROM crr_presence kp WHERE kp.conversation_id = " + k + ".conversation_id AND kp.user_id = " + b.U() + ")" +
+		" AND NOT EXISTS (SELECT 1 FROM crr_phrases kr WHERE " + ChunkRemarks(k, "kr") + " AND NOT " + b.heard("kr") + ")))"
+}
+
+// ChunkPeople is the people filter of chunk k (ADR-0186 §4), the rule of PeopleSQL at the level of
+// a chunk: one of people is an author of a remark of the chunk; with VIEW_CONVERSATIONS in the
+// room also one who was in the voice while a remark of it sounded. A reader by presence gets
+// the authors only: who else was listening is not theirs to ask (they learn nobody else's
+// presence, ADR-0181 §6.4). Goes next to Chunk: the remarks it looks at are the reader's.
+func (b *Bound) ChunkPeople(k, people string) string {
+	return "EXISTS (SELECT 1 FROM crr_phrases kf WHERE " + ChunkRemarks(k, "kf") + " AND (kf.author_user_id = ANY(" + people + "::uuid[])" +
+		" OR (" + k + ".room_id = ANY(" + b.F() + ") AND EXISTS (SELECT 1 FROM crr_presence kpp WHERE kpp.conversation_id = kf.conversation_id" +
+		" AND kpp.user_id = ANY(" + people + "::uuid[]) AND kpp.joined_at < kf.started_at + kf.duration_ms * interval '1 millisecond'" +
+		" AND (kpp.left_at IS NULL OR kpp.left_at > kf.started_at)))))"
+}
+
 // someHeard: the reader heard at least one remark of conversation c. The first condition is implied
 // by the second and only makes it cheap: one probe of the presence key says the reader was never
 // in the conversation — without it every remark of every conversation of a room is probed
@@ -138,6 +163,25 @@ func (b *Bound) someHeard(c string) string {
 func (b *Bound) allHeard(c string) string {
 	return "(" + b.someHeard(c) + " AND NOT EXISTS (SELECT 1 FROM crr_phrases ap WHERE ap.conversation_id = " + c + ".id AND NOT " + b.heard("ap") + "))"
 }
+
+// HeardSpan is a LATERAL join (alias hspan) of what a reader who reads only what they heard
+// knows of conversation c (ADR-0181 §6.4): hspan.started — the start of the first remark they
+// heard, hspan.ended — the end of the last, hspan.speech_ms — their duration. The bounds of the
+// whole conversation are not theirs: a partial participant must not learn how long it went on
+// without them. NULL in a room the reader reads in full or whose times they manage (Full,
+// Times) — and for a reader who heard nothing; the caller falls back to the conversation's own
+// columns there (SeenStart, SeenSpeech).
+func (b *Bound) HeardSpan(c string) string {
+	return " LEFT JOIN LATERAL (SELECT min(hs.started_at) AS started, max(hs.started_at + hs.duration_ms * interval '1 millisecond') AS ended," +
+		" sum(hs.duration_ms)::bigint AS speech_ms FROM crr_phrases hs WHERE NOT (" + c + ".room_id = ANY(" + b.F() + ") OR " + c + ".room_id = ANY(" + b.T() + "))" +
+		" AND hs.conversation_id = " + c + ".id AND hs.room_id = ANY(" + b.H() + ") AND " + b.heard("hs") + ") hspan ON true"
+}
+
+// SeenStart is the start of conversation c as the reader may know it (needs HeardSpan).
+func SeenStart(c string) string { return "coalesce(hspan.started, " + c + ".started_at)" }
+
+// SeenSpeech is the speech of conversation c as the reader may know it (needs HeardSpan).
+func SeenSpeech(c string) string { return "coalesce(hspan.speech_ms, " + c + ".speech_ms)" }
 
 // Readable is the condition that the reader may read something of conversation c (crr_conversations) — all of it, or
 // the remarks they heard. Deleted conversations never.

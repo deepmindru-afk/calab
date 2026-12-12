@@ -1,6 +1,6 @@
-import { create } from '@bufbuild/protobuf';
+import { create, type MessageInitShape } from '@bufbuild/protobuf';
 import { timestampFromMs } from '@bufbuild/protobuf/wkt';
-import { MessageKind, MessageSchema, RecordingStatus, RoomRecordingSchema, RoomRecordingState } from '@calaba/protocol';
+import { MessageKind, MessageSchema, RecordingCardSchema, RecordingStatus, RoomRecordingSchema, RoomRecordingState } from '@calaba/protocol';
 import { describe, expect, it } from 'vitest';
 import { t } from '../i18n';
 import {
@@ -8,21 +8,26 @@ import {
   cardStatus,
   durationText,
   formatPairCode,
+  mayRetranscribe,
   pairCodeComplete,
   pairErrorKey,
   recPulseDelay,
   recordingCardOf,
+  retranscribeRefusalKey,
   retryActions,
   retryRefusalKey,
   stopReasonKey,
   systemPreview,
+  NOT_RECORDED_MS,
   withEvent,
+  withNotRecorded,
   withSnapshot,
+  withoutExpired,
   withoutRooms,
   type RecordingMap,
 } from './recording';
 
-const rec = (roomId: string, recordingId: string, state: RoomRecordingState, extra: { ws?: string; by?: string; since?: number; reason?: string } = {}) =>
+const rec = (roomId: string, recordingId: string, state: RoomRecordingState, extra: { ws?: string; by?: string; since?: number; reason?: string; auto?: boolean } = {}) =>
   create(RoomRecordingSchema, {
     workspaceId: extra.ws ?? 'w1',
     roomId,
@@ -31,6 +36,7 @@ const rec = (roomId: string, recordingId: string, state: RoomRecordingState, ext
     byUserId: extra.by ?? 'boris',
     since: timestampFromMs(extra.since ?? 1_000),
     stopReason: extra.reason ?? '',
+    auto: extra.auto ?? false,
   });
 
 describe('pairing code mask', () => {
@@ -67,13 +73,13 @@ describe('pairing code mask', () => {
 describe('recording state from READY and ROOM_RECORDING', () => {
   it('a snapshot replaces its workspace only, ACTIVE entries only', () => {
     const before: RecordingMap = {
-      r1: { workspaceId: 'w1', recordingId: 'old', byUserId: 'x', since: 1 },
-      r9: { workspaceId: 'w2', recordingId: 'other', byUserId: 'y', since: 2 },
+      r1: { workspaceId: 'w1', recordingId: 'old', byUserId: 'x', auto: false, since: 1 },
+      r9: { workspaceId: 'w2', recordingId: 'other', byUserId: 'y', auto: false, since: 2 },
     };
     const next = withSnapshot(before, 'w1', [rec('r2', 'a', RoomRecordingState.ACTIVE, { since: 5_000 }), rec('r3', 'b', RoomRecordingState.STOPPED)]);
     expect(next).toEqual({
       r9: before['r9'],
-      r2: { workspaceId: 'w1', recordingId: 'a', byUserId: 'boris', since: 5_000 },
+      r2: { workspaceId: 'w1', recordingId: 'a', byUserId: 'boris', auto: false, since: 5_000 },
     });
   });
 
@@ -97,10 +103,40 @@ describe('recording state from READY and ROOM_RECORDING', () => {
   });
 
   it('every stop reason has its own text', () => {
-    const reasons = ['user', 'empty', 'max_duration', 'disabled', 'plan_inactive', 'egress', 'lost'];
+    const reasons = ['user', 'empty', 'max_duration', 'disabled', 'plan_inactive', 'egress', 'lost', 'alone', 'autorecord_off'];
     const keys = reasons.map(stopReasonKey);
     expect(new Set(keys).size).toBe(reasons.length);
     expect(stopReasonKey('something-new')).toBe('rec.stop.other');
+  });
+
+  it('the autorecord flag, not an empty starter, says «auto»', () => {
+    const map = withSnapshot({}, 'w1', [
+      rec('r1', 'a', RoomRecordingState.ACTIVE, { by: '', auto: true }),
+      rec('r2', 'b', RoomRecordingState.ACTIVE, { by: '' }), // a manual recording whose starter's account is gone
+    ]);
+    expect(map['r1']?.auto).toBe(true);
+    expect(map['r2']?.auto).toBe(false);
+  });
+
+  it('not recorded: NO_SLOT / AUTO_FAILED show the line, a start clears it, it ends by itself', () => {
+    const one = withNotRecorded({}, rec('r1', '', RoomRecordingState.NO_SLOT), 1000);
+    expect(one).toEqual({ r1: { kind: 'noSlot', workspaceId: 'w1', until: 1000 + NOT_RECORDED_MS } });
+    expect(withEvent({}, rec('r1', '', RoomRecordingState.NO_SLOT))).toEqual({});
+    expect(withNotRecorded(one, rec('r2', 'b', RoomRecordingState.STOPPED), 2000)).toBe(one);
+    expect(withNotRecorded(one, rec('r1', 'a', RoomRecordingState.ACTIVE), 2000)).toEqual({});
+    expect(withNotRecorded(one, rec('r1', 'a', RoomRecordingState.STOPPED), 2000)).toBe(one);
+    expect(withNotRecorded(one, rec('r1', '', RoomRecordingState.NO_SLOT), 61_000)).toEqual({ r1: { kind: 'noSlot', workspaceId: 'w1', until: 61_000 + NOT_RECORDED_MS } });
+    expect(withoutExpired(one, 1000 + NOT_RECORDED_MS - 1)).toBe(one);
+    expect(withoutExpired(one, 1000 + NOT_RECORDED_MS)).toEqual({});
+    // The autorecord gave up: its own text, replacing a no-slot line of the room.
+    const failed = withNotRecorded(one, rec('r1', '', RoomRecordingState.AUTO_FAILED), 3000);
+    expect(failed['r1']?.kind).toBe('failed');
+  });
+
+  it('a deleted room / a left workspace drops its not-recorded line', () => {
+    const map = withNotRecorded(withNotRecorded({}, rec('r1', '', RoomRecordingState.NO_SLOT), 0), rec('r2', '', RoomRecordingState.AUTO_FAILED, { ws: 'w2' }), 0);
+    expect(Object.keys(withoutRooms(map, (id) => id === 'r1'))).toEqual(['r2']);
+    expect(Object.keys(withoutRooms(map, (_id, r) => r.workspaceId === 'w2'))).toEqual(['r1']);
   });
 });
 
@@ -149,6 +185,29 @@ describe('chat card', () => {
     expect(retryRefusalKey('ERROR_CODE_ALREADY_UPLOADED')).toBe('rec.retry.alreadyUploaded');
     expect(retryRefusalKey('ERROR_CODE_CONFLICT')).toBe('rec.retry.changed');
     expect(retryRefusalKey('ERROR_CODE_INTERNAL')).toBeNull();
+  });
+
+  it('«Перезапустить расшифровку» (CBF-280): a done card with its audio, or a failed one whose audio we still have', () => {
+    const may = (card: MessageInitShape<typeof RecordingCardSchema>) =>
+      mayRetranscribe(create(RecordingCardSchema, { status: RecordingStatus.DONE, notUploaded: true, fileGone: true, ...card }));
+    // Done: only while the audio attachment is kept (it is what the re-run sends).
+    expect(may({ audioUntil: timestampFromMs(Date.now() + 86_400_000) })).toBe(true);
+    expect(may({})).toBe(false);
+    // Failed after the file reached GPTunneL, our copy still here.
+    expect(may({ status: RecordingStatus.FAILED, notUploaded: false, fileGone: false })).toBe(true);
+    // Failed, no audio left to send (never delivered, or the local file is gone).
+    expect(may({ status: RecordingStatus.FAILED, notUploaded: true, fileGone: false })).toBe(false);
+    expect(may({ status: RecordingStatus.FAILED, notUploaded: false, fileGone: true })).toBe(false);
+    // Working states and deleted cards never re-run.
+    for (const s of [RecordingStatus.RECORDING, RecordingStatus.UPLOADING, RecordingStatus.PROCESSING]) expect(may({ status: s, audioUntil: timestampFromMs(1) })).toBe(false);
+    expect(may({ deletedAt: timestampFromMs(1) })).toBe(false);
+  });
+
+  it('a refused re-run says why', () => {
+    expect(retranscribeRefusalKey('ERROR_CODE_FILE_GONE')).toBe('rec.retry.fileGone');
+    expect(retranscribeRefusalKey('ERROR_CODE_CONFLICT')).toBe('rec.retranscribe.busy');
+    expect(retranscribeRefusalKey('ERROR_CODE_NOT_FOUND')).toBe('rec.retranscribe.busy');
+    expect(retranscribeRefusalKey('ERROR_CODE_INTERNAL')).toBeNull();
   });
 
   it('a user message is not a card', () => {

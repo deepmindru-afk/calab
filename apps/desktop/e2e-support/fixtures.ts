@@ -373,7 +373,7 @@ export interface BotRec {
   revokedAt?: Timestamp;
   webhook?: BotWebhook;
   /** ADR-0111: members who let it act on their behalf, and pending suggestions, per workspace. */
-  delegations?: Record<string, Array<{ userId: string; since: Timestamp }>>;
+  delegations?: Record<string, Array<{ userId: string; since: Timestamp; conversations?: boolean }>>;
   delegationInvites?: Record<string, Array<{ userId: string; invitedBy: string; createdAt: Timestamp }>>;
 }
 
@@ -594,6 +594,7 @@ export const FREE_PLAN_LIMITS: PlanLimits = create(PlanLimitsSchema, {
   members: 50,
   bots: 1,
   boards: 3,
+  boardTasks: 10_000,
   canvases: 3,
   stickerPacks: 1,
   stickers: 200,
@@ -611,6 +612,7 @@ export const TEAM_PLAN_LIMITS: PlanLimits = create(PlanLimitsSchema, {
   members: 100,
   bots: 5,
   boards: 30,
+  boardTasks: 10_000,
   canvases: 30,
   streamsPerRoom: 2,
   camerasPerRoom: 10,
@@ -624,6 +626,7 @@ export const ENTERPRISE_PLAN_LIMITS: PlanLimits = create(PlanLimitsSchema, {
   members: 500,
   bots: 20,
   boards: 50,
+  boardTasks: 10_000,
   canvases: 100,
   streamsPerRoom: 5,
   camerasPerRoom: 25,
@@ -1200,6 +1203,8 @@ export function buildState(scenario: Scenario): MockState {
       streamsPerRoom: 2,
       storageMb: 5120n,
       members: 0,
+      // CBF-270: an older custom row reads as 10 000 live tasks per board on the server.
+      boardTasks: 10_000,
     }),
     'Пилот для сообщества до весны',
     '2026-01-12T15:30:00Z',

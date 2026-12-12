@@ -73,14 +73,19 @@ SELECT s.* FROM room_notification_settings s
 WHERE s.user_id = sqlc.arg('user_id')::uuid AND s.room_id = ANY(sqlc.arg('room_ids')::uuid[]);
 
 -- name: UpsertWorkspaceNotificationSettings :one
-INSERT INTO workspace_notification_settings (user_id, workspace_id, level, muted_until, task_level)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (user_id, workspace_id) DO UPDATE SET level = EXCLUDED.level, muted_until = EXCLUDED.muted_until, task_level = EXCLUDED.task_level
+INSERT INTO workspace_notification_settings (user_id, workspace_id, level, muted_until, task_level, wiki_level)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (user_id, workspace_id) DO UPDATE SET level = EXCLUDED.level, muted_until = EXCLUDED.muted_until, task_level = EXCLUDED.task_level, wiki_level = EXCLUDED.wiki_level
 RETURNING *;
 
 -- name: GetWorkspaceTaskLevel :one
 -- The stored «Задачи» level of the user in the workspace ('all' without a row, ADR-0042).
 SELECT coalesce((SELECT s.task_level FROM workspace_notification_settings s
+    WHERE s.user_id = $1 AND s.workspace_id = $2), 'all')::text;
+
+-- name: GetWorkspaceWikiLevel :one
+-- The stored «Вики» level of the user in the workspace ('all' without a row, CBF-303).
+SELECT coalesce((SELECT s.wiki_level FROM workspace_notification_settings s
     WHERE s.user_id = $1 AND s.workspace_id = $2), 'all')::text;
 
 -- name: DeleteWorkspaceNotificationSettings :exec
@@ -91,3 +96,19 @@ DELETE FROM workspace_notification_settings WHERE user_id = $1 AND workspace_id 
 SELECT s.* FROM workspace_notification_settings s
 JOIN workspace_members m ON m.workspace_id = s.workspace_id AND m.user_id = s.user_id
 WHERE s.user_id = $1;
+
+-- name: ListRoleMentionHolders :many
+-- Role mentions (ADR-0188): the distinct holders of the given roles of this workspace that are
+-- mentionable (any of them with any_role: the author has MENTION_EVERYONE in the room), but the
+-- author; lowest ids first, at most lim. member_roles_role_idx (workspace_id, role_id).
+-- The built-in member role is held by every non-guest member: its flag never opens it, a mention
+-- of it is @everyone and needs the same right.
+SELECT DISTINCT x.user_id::uuid AS user_id
+FROM member_roles x
+JOIN workspace_roles wr ON wr.id = x.role_id AND wr.workspace_id = x.workspace_id
+WHERE x.workspace_id = sqlc.arg('workspace_id')::uuid
+  AND x.role_id = ANY(sqlc.arg('role_ids')::uuid[])
+  AND ((wr.mentionable AND wr.builtin IS DISTINCT FROM 'member') OR sqlc.arg('any_role')::boolean)
+  AND x.user_id <> sqlc.arg('author_id')::uuid
+ORDER BY 1
+LIMIT sqlc.arg('lim');

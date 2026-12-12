@@ -4,6 +4,9 @@ package app_test
 
 import (
 	"context"
+	"os"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -33,8 +36,12 @@ func autoRoom(t *testing.T, o *user, wsID string) *v1.TempRoomResponse {
 		t.Fatalf("autorecord: %v", ur.GetRoom())
 	}
 	t.Cleanup(func() {
-		// Free the server-wide slots for the tests that follow.
-		_, _ = testDB.Pool.Exec(context.Background(), `DELETE FROM room_recordings WHERE room_id = $1`, tr.GetRoom().GetId())
+		// Free the server-wide slots for the tests that follow. The people stay in the call, so
+		// the autorecord goes off first: else the app's worker (AutoMaintain) starts it again
+		// and the recording holds a slot for the rest of the run.
+		ctx := context.Background()
+		_, _ = testDB.Pool.Exec(ctx, `UPDATE rooms SET meeting_autorecord = false WHERE id = $1`, tr.GetRoom().GetId())
+		_, _ = testDB.Pool.Exec(ctx, `DELETE FROM room_recordings WHERE room_id = $1`, tr.GetRoom().GetId())
 	})
 	return tr
 }
@@ -189,6 +196,7 @@ func TestMeetingAutorecord(t *testing.T) {
 		t.Fatalf("after a manual stop: %q", res)
 	}
 	testApp.Recording.AutoMaintain(context.Background())
+	testApp.Recording.WaitAuto() // the starts run off the worker
 	if _, _, ok := activeRec(t, rid); ok {
 		t.Fatal("autorecord after a manual stop in the same call")
 	}
@@ -227,6 +235,11 @@ func TestMeetingAutorecord(t *testing.T) {
 // starts (two API instances, the worker and a join) leave one recording.
 func TestMeetingAutorecordLimits(t *testing.T) {
 	liveKitUp(t)
+	// The test makes the attempts itself, each right after forgetting the spacing key: the app's
+	// worker (AutoMaintain every Maintain) must not slip an attempt of its own in between — it
+	// would take the key (our attempt returns "") or still be starting the recording when the
+	// test counts the rows. The test runs the worker's pass itself where it matters.
+	holdRecordingWorker(t)
 	o, bob, ws, _ := setupTeam(t)
 	tr := autoRoom(t, o, ws.GetId())
 	rid := tr.GetRoom().GetId()
@@ -240,6 +253,7 @@ func TestMeetingAutorecordLimits(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	testApp.Recording.WaitAuto() // the joins' starts have returned
 	if res := autoStart(t, rid); res != recording.AutoNotPaired {
 		t.Fatalf("not paired: %q", res)
 	}
@@ -266,17 +280,42 @@ func TestMeetingAutorecordLimits(t *testing.T) {
 		others = append(others, id)
 	}
 	noSlot := autostartMetric(t, recording.AutoNoSlot)
+	g := dialGW(t)
+	g.identify(bob.token)
 	if res := autoStart(t, rid); res != recording.AutoNoSlot {
 		t.Fatalf("no slot: %q", res)
 	}
 	if autostartMetric(t, recording.AutoNoSlot) < noSlot+1 || recordingsOf(t, rid) != 0 {
 		t.Fatal("no_slot: metric or a recording")
 	}
+	// Those in the call learn it did not start (the clients' «нет свободных слотов»).
+	g.wait("ROOM_RECORDING no slot", func(e *v1.DispatchEvent) bool {
+		r := e.GetRoomRecording()
+		return r.GetRoomId() == rid && r.GetState() == v1.RoomRecordingState_ROOM_RECORDING_STATE_NO_SLOT && r.GetRecordingId() == ""
+	})
+	// The chat gets one line «Запись не началась» per call: the retry a minute later is silent.
+	skippedLines := func() int {
+		var n int
+		if err := testDB.Pool.QueryRow(context.Background(), `SELECT count(*) FROM messages WHERE room_id = $1 AND kind = 'system' AND payload ? 'autorecordSkipped'`, rid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	if n := skippedLines(); n != 1 {
+		t.Fatalf("no-slot lines after the first attempt: %d", n)
+	}
+	if res := autoStart(t, rid); res != recording.AutoNoSlot {
+		t.Fatalf("no slot again: %q", res)
+	}
+	if n := skippedLines(); n != 1 {
+		t.Fatalf("no-slot lines after the retry: %d", n)
+	}
 	sqlExec(t, `DELETE FROM room_recordings WHERE id = ANY($1::uuid[])`, others)
 
 	// A minute later the worker tries again and starts it.
 	autoAgain(t, rid)
 	testApp.Recording.AutoMaintain(context.Background())
+	testApp.Recording.WaitAuto() // the starts run off the worker
 	if _, by, ok := activeRec(t, rid); !ok || by != "" {
 		t.Fatalf("worker retry: %v %q", ok, by)
 	}
@@ -285,7 +324,8 @@ func TestMeetingAutorecordLimits(t *testing.T) {
 	sqlExec(t, `DELETE FROM room_recordings WHERE room_id = $1`, rid) // forget the manual stop
 
 	// Racing starts: each forgets the spacing key first (as instances whose attempts are a
-	// minute apart would), still one recording and one egress.
+	// minute apart would), and the worker's pass races them too: still one recording and one
+	// egress.
 	egFake.mu.Lock()
 	before := len(egFake.starts)
 	egFake.mu.Unlock()
@@ -303,7 +343,13 @@ func TestMeetingAutorecordLimits(t *testing.T) {
 			results <- res
 		}()
 	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		testApp.Recording.AutoMaintain(context.Background())
+	}()
 	wg.Wait()
+	testApp.Recording.WaitAuto() // the worker's start runs off it
 	close(results)
 	n := 0
 	for r := range results {
@@ -315,9 +361,180 @@ func TestMeetingAutorecordLimits(t *testing.T) {
 	starts := len(egFake.starts) - before
 	egFake.mu.Unlock()
 	// The worker may win the race too: then no goroutine reports started.
-	if n > 1 || starts > 1 || recordingsOf(t, rid) != 1 {
+	if n > 1 || starts != 1 || recordingsOf(t, rid) != 1 {
 		t.Fatalf("race: %d started, %d egresses, %d rows", n, starts, recordingsOf(t, rid))
 	}
 	bob.must(200, "POST", "/api/rooms/"+rid+"/recording/stop", nil, nil)
 	endEgress(t, rid)
+}
+
+// TestMeetingAutorecordStops (ADR-0181 §2): an autorecord with one person alone in the call for
+// 10 min stops ("alone"; a manual recording does not); egress failures back the attempts off
+// (2^n minutes after the last) and after 5 in a call stop them until the call ends.
+func TestMeetingAutorecordStops(t *testing.T) {
+	liveKitUp(t)
+	// The test runs Maintain and AutoStart itself and moves the service's clock: the app's worker
+	// must not run them at the same time (its Maintain or AutoMaintain under the moved clock would
+	// make attempts of their own, and Now would be read while the test sets it).
+	holdRecordingWorker(t)
+	ctx := context.Background()
+	o, bob, ws, _ := setupTeam(t)
+	pairWorkspace(t, o, ws.GetId())
+	rid := autoRoom(t, o, ws.GetId()).GetRoom().GetId()
+	roomName := "ws_" + ws.GetId() + "_room_" + rid
+	bobID := inCall(t, bob, ws, rid)
+	inCall(t, o, ws, rid) // the second join starts it (off the webhook)
+	var id string
+	// Recording, not just pending: Maintain skips a recording whose egress is still starting.
+	waitFor(t, "the autorecord of two people", func() bool {
+		cur, by, ok := activeRec(t, rid)
+		if !ok || by != "" {
+			return false
+		}
+		id = cur
+		st, _, _, _ := recState(t, cur)
+		return st == "recording"
+	})
+	setAlone := func(rec string, d time.Duration) {
+		t.Helper()
+		v := strconv.FormatInt(time.Now().Add(-d).UnixMilli(), 10)
+		if err := testRedis.Do(ctx, testRedis.B().Set().Key(redisx.Key("rec:alone:"+rec)).Value(v).Build()).Error(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Bob leaves: the owner is alone. Under 10 min the recording goes on…
+	if st := webhook(t, whEvent("participant_left", roomName, bobID, nil), "secret"); st != 200 {
+		t.Fatalf("participant_left: %d", st)
+	}
+	testApp.Recording.Maintain(ctx)
+	if _, _, ok := activeRec(t, rid); !ok {
+		t.Fatal("stopped at once with one person")
+	}
+	// …past 10 min it stops.
+	setAlone(id, 11*time.Minute)
+	testApp.Recording.Maintain(ctx)
+	var reason string
+	if err := testDB.Pool.QueryRow(ctx, `SELECT stop_reason FROM room_recordings WHERE id = $1`, id).Scan(&reason); err != nil || reason != recording.StopAlone {
+		t.Fatalf("alone for 10 min: %q %v", reason, err)
+	}
+	endEgress(t, rid)
+	// A manual recording is not an autorecord: one person may record alone.
+	var start v1.StartRecordingResponse
+	o.must(200, "POST", "/api/rooms/"+rid+"/recording/start", nil, &start)
+	mid := start.GetRecording().GetRecordingId()
+	setAlone(mid, 11*time.Minute)
+	testApp.Recording.Maintain(ctx)
+	if cur, _, ok := activeRec(t, rid); !ok || cur != mid {
+		t.Fatal("a manual recording stopped as alone")
+	}
+	o.must(200, "POST", "/api/rooms/"+rid+"/recording/stop", nil, nil)
+	endEgress(t, rid)
+	sqlExec(t, `DELETE FROM room_recordings WHERE room_id = $1`, rid) // forget the manual stop
+
+	// The egress fails: each failure doubles the pause before the next attempt.
+	setFail := func(on bool) {
+		egFake.mu.Lock()
+		egFake.fail = on
+		egFake.mu.Unlock()
+	}
+	setFail(true)
+	t.Cleanup(func() { setFail(false) })
+	failures := func() int {
+		t.Helper()
+		var n int
+		if err := testDB.Pool.QueryRow(ctx, `SELECT count(*) FROM room_recordings WHERE room_id = $1 AND error = 'recorder_failed'`, rid).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	try := func() {
+		t.Helper()
+		autoAgain(t, rid)
+		if _, err := testApp.Recording.AutoStart(ctx, uuid.MustParse(rid)); err == nil {
+			t.Fatal("a failing egress started")
+		}
+	}
+	// Bob is back: his join tries at once (off the webhook) and fails.
+	autoAgain(t, rid)
+	inCall(t, bob, ws, rid)
+	waitFor(t, "the join's failed attempt", func() bool { return failures() == 1 })
+	testApp.Recording.WaitAuto() // the join's start has returned: it reads Now no more
+	// The rows are of this call (since its start), so the clock moves instead of them.
+	clock := testApp.Recording.Now
+	t.Cleanup(func() { testApp.Recording.Now = clock })
+	ahead := func(d time.Duration) {
+		testApp.Recording.Now = func() time.Time { return time.Now().Add(d) }
+	}
+	// A minute later (the usual spacing) nothing is tried: the pause is 2 min after one failure.
+	ahead(61 * time.Second)
+	autoAgain(t, rid)
+	if res := autoStart(t, rid); res != "" || failures() != 1 {
+		t.Fatalf("within the backoff: %q, %d failures", res, failures())
+	}
+	ahead(121 * time.Second)
+	try()
+	if failures() != 2 {
+		t.Fatalf("after the backoff: %d failures", failures())
+	}
+	// Five failures in the call: no more attempts until it ends, even with a working egress.
+	for range 3 {
+		sqlExec(t, `INSERT INTO room_recordings (workspace_id, room_id, status, error, stop_reason, file, started_at, auto)
+			VALUES ($1, $2, 'failed', 'recorder_failed', 'egress', 'x.mp4', now(), true)`, ws.GetId(), rid)
+	}
+	ahead(24 * time.Hour)
+	setFail(false)
+	if res := autoStart(t, rid); res != recording.AutoGaveUp || failures() != 5 {
+		t.Fatalf("after 5 failures: %q, %d failures", res, failures())
+	}
+	if _, _, ok := activeRec(t, rid); ok {
+		t.Fatal("an autorecord after 5 failures in the call")
+	}
+}
+
+// TestRecordingCardAutoBackfill: migration 00181 puts "auto" on the cards (and forwarded copies)
+// of autorecords posted before the flag, and touches nothing else.
+func TestRecordingCardAutoBackfill(t *testing.T) {
+	o, _, ws, room := setupTeam(t)
+	rid := room.GetId()
+	card := func(nonce string) string {
+		id := send(t, o, rid, "x", nonce).GetId()
+		sqlExec(t, `UPDATE messages SET kind = 'system', content = '', payload = '{"recording":{"recordingId":"r","status":"RECORDING_STATUS_DONE"}}' WHERE id = $1`, id)
+		return id
+	}
+	rec := func(msg string, auto bool) {
+		sqlExec(t, `INSERT INTO room_recordings (workspace_id, room_id, status, file, auto, message_id) VALUES ($1, $2, 'done', 'x.mp4', $3, $4)`, ws.GetId(), rid, auto, msg)
+	}
+	oldAuto, manual, flagged, orphan := card("bf1"), card("bf2"), card("bf3"), card("bf5")
+	rec(oldAuto, true)
+	rec(manual, false)
+	rec(flagged, true)
+	// A manual recording whose starter's account is gone: 00177 marked the row auto, but the card
+	// still names the starter — it is not an autorecord.
+	rec(orphan, true)
+	sqlExec(t, `UPDATE messages SET payload = '{"recording":{"recordingId":"r","startedBy":"0193a8c0-0000-7000-8000-000000000001"}}' WHERE id = $1`, orphan)
+	sqlExec(t, `UPDATE messages SET payload = '{"recording":{"recordingId":"r","auto":true}}' WHERE id = $1`, flagged)
+	copyID := send(t, o, rid, "x", "bf4").GetId()
+	sqlExec(t, `UPDATE messages SET kind = 'system', content = '', payload = '{"recording":{"recordingId":"r"}}', forwarded_from = $2, forward_sent_at = now() WHERE id = $1`, copyID, oldAuto)
+
+	raw, err := os.ReadFile("../db/migrations/00181_recording_card_auto_backfill.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	up := strings.SplitN(strings.SplitN(string(raw), "-- +goose Up", 2)[1], "-- +goose Down", 2)[0]
+	sqlExec(t, up)
+	sqlExec(t, up) // idempotent
+
+	auto := func(id string) string {
+		var v *string
+		if err := testDB.Pool.QueryRow(context.Background(), `SELECT payload -> 'recording' ->> 'auto' FROM messages WHERE id = $1`, id).Scan(&v); err != nil {
+			t.Fatal(err)
+		}
+		if v == nil {
+			return ""
+		}
+		return *v
+	}
+	if auto(oldAuto) != "true" || auto(copyID) != "true" || auto(flagged) != "true" || auto(manual) != "" || auto(orphan) != "" {
+		t.Fatalf("backfill: old %q copy %q flagged %q manual %q orphan %q", auto(oldAuto), auto(copyID), auto(flagged), auto(manual), auto(orphan))
+	}
 }

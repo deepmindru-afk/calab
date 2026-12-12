@@ -8,6 +8,7 @@ import { api } from '../../lib/api/endpoints';
 import { useRooms } from '../../stores/rooms';
 import { toast } from '../../stores/toasts';
 import { useUi } from '../../stores/ui';
+import { isMobileNow } from '../../lib/mobile';
 import { withRole } from '../../lib/roles';
 import { memberName, rolesOf, useWorkspaces } from '../../stores/workspaces';
 
@@ -67,6 +68,11 @@ export function setMemberRole(workspaceId: string, userId: string, role: Workspa
  * member's complete set. An older server (no role_ids) knows only admin ↔ member (legacy PATCH).
  */
 export function toggleMemberRole(workspaceId: string, userId: string, role: Role, on: boolean): Promise<void> {
+  return setRoleOf(workspaceId, userId, role, on).catch((e: unknown) => toast.error(peopleError(e)));
+}
+
+/** toggleMemberRole without the toast: rejects with the server's refusal (the bulk assignment collects them). */
+function setRoleOf(workspaceId: string, userId: string, role: Role, on: boolean): Promise<void> {
   const entry = useWorkspaces.getState().byId[workspaceId];
   const m = entry?.members[userId];
   if (!entry || !m) return Promise.resolve();
@@ -76,12 +82,42 @@ export function toggleMemberRole(workspaceId: string, userId: string, role: Role
         ? api.workspaces.updateMember(workspaceId, userId, { role: on ? WorkspaceRole.ADMIN : WorkspaceRole.MEMBER })
         : Promise.reject(new Error('custom roles need a newer server'))
       : api.workspaces.setMemberRoles(workspaceId, userId, withRole(rolesOf(entry, userId).map((r) => r.id), role.id, on));
-  return p.then(
-    (r) => {
-      if (r.member) useWorkspaces.getState().upsertMember(r.member);
-    },
-    (e: unknown) => toast.error(peopleError(e)),
-  );
+  return p.then((r) => {
+    if (r.member) useWorkspaces.getState().upsertMember(r.member);
+  });
+}
+
+/** At most this many role requests in flight during a bulk assignment. */
+const BULK_PARALLEL = 4;
+
+/**
+ * Give `role` to several members at once (CBF-260): one PUT …/members/{uid}/roles per member —
+ * the server checks every rule (hierarchy, owner, guests, billing) for each, exactly as for a
+ * single assignment. Never stops at a refusal: returns who got it and each refusal's text.
+ */
+export async function assignRoleToMany(
+  workspaceId: string,
+  role: Role,
+  userIds: readonly string[],
+): Promise<{ ok: string[]; failed: Array<{ userId: string; error: string }> }> {
+  const ok: string[] = [];
+  const failed: Array<{ userId: string; error: string }> = [];
+  let next = 0;
+  const worker = async (): Promise<void> => {
+    while (next < userIds.length) {
+      const userId = userIds[next++] ?? '';
+      try {
+        await setRoleOf(workspaceId, userId, role, true);
+        ok.push(userId);
+      } catch (e) {
+        failed.push({ userId, error: peopleError(e) });
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(BULK_PARALLEL, userIds.length) }, worker));
+  const order = new Map(userIds.map((id, i) => [id, i]));
+  failed.sort((a, b) => (order.get(a.userId) ?? 0) - (order.get(b.userId) ?? 0));
+  return { ok, failed };
 }
 
 export function openProfile(workspaceId: string, userId: string, note = false): void {
@@ -133,4 +169,14 @@ export async function banMember(workspaceId: string, userId: string): Promise<vo
       toast.info(t('ban.done', { name }));
     }),
   );
+}
+
+/**
+ * «Показать комнату» (a member's voice room from the members column / profile): the room list
+ * scrolls to the room and flashes it, the open chat stays. The phone has no side column: it opens
+ * the room.
+ */
+export function showRoom(workspaceId: string, roomId: string): void {
+  if (isMobileNow()) useUi.getState().openRoom(workspaceId, roomId);
+  else useUi.getState().revealRoom(workspaceId, roomId);
 }

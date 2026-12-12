@@ -31,6 +31,7 @@ import { ruCanvas } from './canvas';
 import { ruCanvasBoard } from './canvasBoard';
 import { ruCanvasPhone } from './canvasPhone';
 import { ruCanvasComments } from './canvasComments';
+import { ruWikiComments } from './wikiComments';
 import { ruCanvasShare } from './canvasShare';
 import { ruBoards } from './boards';
 import { ruBoards2 } from './boards2';
@@ -119,6 +120,8 @@ export const ru = {
   ...ruCanvasBoard,
   ...ruCanvasPhone,
   ...ruCanvasComments,
+
+  ...ruWikiComments,
   ...ruCanvasShare,
   ...ruBoards,
   ...ruBoards2,
@@ -845,6 +848,9 @@ export const ru = {
   'main.webAppOpenLink': 'Открыть ссылку в браузере',
   'main.webAppCopyLink': 'Копировать адрес ссылки',
   'main.webAppOpenPage': 'Открыть страницу в браузере',
+  'main.menuCopyImage': 'Копировать изображение',
+  'main.menuCopyAddress': 'Копировать адрес почты',
+  'main.menuWriteTo': 'Написать письмо',
   'main.checkoutTitle': 'Оплата',
   'main.checkoutCancel': 'Отмена',
 } as const;

@@ -12,14 +12,21 @@ import (
 // The API's metrics of continuous recording (ADR-0181 §11); the recorder exports its own
 // (rooms, tracks, room and speech seconds, phrases by result, spool).
 var (
+	metricChunkPasses = promauto.NewCounterVec(prometheus.CounterOpts{Name: "calaba_crr_chunk_conversations_total",
+		Help: "Conversations cut into RAG chunks (ADR-0186), by result: ok, error."}, []string{"result"})
+	metricChunks = promauto.NewCounterVec(prometheus.CounterOpts{Name: "calaba_crr_chunks_total",
+		Help: "RAG chunks by result of a cut: new, kept (unchanged on a re-cut), gone (replaced or vanished), short (new, under 200 characters)."},
+		[]string{"result"})
 	metricLeased = promauto.NewGauge(prometheus.GaugeOpts{Name: "calaba_crr_leased_rooms",
 		Help: "Rooms a recorder holds a live lease of (the sweeping replica's view)."})
 	metricUnowned = promauto.NewGauge(prometheus.GaugeOpts{Name: "calaba_crr_unowned_rooms",
 		Help: "Rooms that should be recorded and have had no recorder for over a minute."})
+	metricIncapable = promauto.NewGauge(prometheus.GaugeOpts{Name: "calaba_crr_meetings_without_capable_recorder",
+		Help: "Recorded meeting rooms left without a recorder: no live one understands no_audio (older recorders)."})
 	metricAgents = promauto.NewGauge(prometheus.GaugeOpts{Name: "calaba_crr_agents",
 		Help: "Recorders connected to this replica."})
 	metricReceived = promauto.NewCounterVec(prometheus.CounterOpts{Name: "calaba_crr_phrases_received_total",
-		Help: "Phrase uploads by result: stored, duplicate, no_quota (stored, audio kept only until recognized), stale, rejected, error."},
+		Help: "Phrase uploads by result: stored, duplicate, no_quota (stored, audio kept only until recognized), stale, rejected, later (the room is leaving mode A), error."},
 		[]string{"result"})
 	metricQueueDepth = promauto.NewGauge(prometheus.GaugeOpts{Name: "calaba_crr_asr_queue_depth",
 		Help: "Phrases waiting for recognition (pending or leased)."})
@@ -40,11 +47,14 @@ var (
 	metricSummaries = promauto.NewCounterVec(prometheus.CounterOpts{Name: "calaba_crr_summaries_total",
 		Help: "Conversation summaries by result: ok, short (no summary needed), no_ai, retry, failed."}, []string{"result"})
 	metricConversations = promauto.NewCounterVec(prometheus.CounterOpts{Name: "calaba_crr_conversations_total",
-		Help: "Conversations opened and closed."}, []string{"event"})
+		Help: "Conversations opened, closed, dropped as empty (no phrase recognized as words), and empty_kept (empty but longer than the drop limit)."}, []string{"event"})
+	metricSpans = promauto.NewCounterVec(prometheus.CounterOpts{Name: "calaba_crr_speech_spans_total",
+		Help: "Speech spans of recorded meetings (ADR-0181 addendum 2026-12-08) by result: stored, duplicate, outside (no recording then), unknown (not a person, or a phone line that is not recorded or has no call), stale."},
+		[]string{"result"})
 )
 
 func init() {
-	for _, r := range []string{"stored", "duplicate", "no_quota", "stale", "rejected", "error"} {
+	for _, r := range []string{"stored", "duplicate", "no_quota", "stale", "rejected", "later", "error"} {
 		metricReceived.WithLabelValues(r)
 	}
 	for _, r := range []string{"done", "failed", "skipped", "retry", "suspect"} {
@@ -52,6 +62,9 @@ func init() {
 	}
 	for _, r := range []string{"ok", "short", "no_ai", "retry", "failed"} {
 		metricSummaries.WithLabelValues(r)
+	}
+	for _, r := range []string{"stored", "duplicate", "outside", "unknown", "stale"} {
+		metricSpans.WithLabelValues(r)
 	}
 }
 
@@ -76,4 +89,7 @@ func (s *Service) queueMetrics(ctx context.Context) {
 		}
 	}
 	metricLagging.Set(lag)
+	if s.vectors() != nil {
+		s.vectorMetrics(ctx)
+	}
 }

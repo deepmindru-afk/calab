@@ -37,6 +37,7 @@ export const esChat: DictShape<typeof enChat> = {
   'contact.sharedMine': 'Compartiste tu contacto con {bot}: {fields}',
   'contact.sharedOther': '{name} compartió su contacto con {bot}: {fields}',
   'contact.preview': 'Contacto enviado al bot',
+  'rec.autoSkipped': 'La grabación no empezó: todos los espacios están ocupados',
   // feed
   'chat.today': 'Hoy',
   'chat.yesterday': 'Ayer',
@@ -126,12 +127,16 @@ export const esChat: DictShape<typeof enChat> = {
   'chat.notifyFailed': 'No se pudo guardar la configuración de notificaciones',
   // mentions
   'chat.mentionUnknown': 'desconocido',
+  'chat.mentionRoleGone': 'rol eliminado',
+  'chat.mentionRole': 'Rol',
   'chat.mentionEveryone': 'Notificar a todos en la sala',
   'chat.mentionHere': 'Notificar a todos los conectados',
   'chat.mentionGuest': 'Invitado',
   'chat.mentionOutsider': 'Sin acceso: abriremos esta tarjeta',
   'chat.mentionOutsiderHint': 'No ve este tablero: la mención le abre esta tarjeta',
   'chat.mentionList': 'Mencionar',
+  'chat.mentionParticipants': 'Participantes de la tarea',
+  'chat.mentionOthers': 'Los demás',
   // mentions inbox (title bar)
   'chat.inboxLoadMore': 'Mostrar más',
   'chat.inboxUnread': 'Sin leer',

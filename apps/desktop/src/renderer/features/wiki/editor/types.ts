@@ -1,8 +1,11 @@
 import type { Editor, FocusPosition } from '@tiptap/core';
 import type { Awareness } from 'y-protocols/awareness';
 import type * as Y from 'yjs';
+import { t } from '../../../i18n';
 import type { MentionCandidate } from '../../../lib/mentions';
+import type { VoiceMeta } from '../../../lib/voiceNote';
 import type { BlockId } from './blocks';
+import type { CommentMarkSource } from './commentsMarks';
 
 /** People the `@` popover offers and how a mention reads (the page's workspace members). */
 export interface MentionSource {
@@ -19,11 +22,29 @@ export interface PageCandidate {
   icon: string;
 }
 
-/** What a page link shows now: the page, a placeholder while it resolves, or «unavailable» (deleted / no access — no title). */
+/**
+ * What a page link shows now: the page, a placeholder while it resolves, or a degraded state —
+ * «unavailable» (the single-page GET could not tell why), `closed` (exists, no WIKI_VIEW: the
+ * batch resolve of a task description's chip) and `trashed` (in the trash / deleted). No title
+ * in any degraded state.
+ */
 export interface PageLinkView {
-  state: 'page' | 'loading' | 'unavailable';
+  state: 'page' | 'loading' | 'unavailable' | 'closed' | 'trashed';
   title: string;
   icon: string;
+}
+
+/** The label a page link shows in this state — the one mapping of the editor's view and the task description's read chip. */
+export function pageLinkLabel(v: PageLinkView): string {
+  return v.state === 'page'
+    ? v.title || t('wiki.untitled')
+    : v.state === 'loading'
+      ? t('wiki.pageLink.loading')
+      : v.state === 'closed'
+        ? t('wiki.pageLink.closed')
+        : v.state === 'trashed'
+          ? t('wiki.pageLink.trashed')
+          : t('wiki.pageLink.unavailable');
 }
 
 /**
@@ -54,6 +75,11 @@ export interface UploadedImage {
   height: number;
 }
 
+/** An audio file uploaded into the page (CBF-301): the doc keeps the file id (and its own attrs). */
+export interface UploadedAudio {
+  fileId: string;
+}
+
 export interface WikiEditorUser {
   id: string;
   name: string;
@@ -72,11 +98,23 @@ export interface WikiEditorProps {
   me: WikiEditorUser;
   /** Uploads a pasted / dropped / picked image into the page (`POST /api/wiki/pages/{id}/files`). */
   onUploadImage?: (file: File) => Promise<UploadedImage>;
+  /**
+   * Uploads an audio file into the page (CBF-301): a picked / dropped file (`voice` null) or the
+   * recorder's Ogg/Opus note with its duration and waveform (also sent as the upload's voice meta).
+   */
+  onUploadAudio?: (file: File, voice: VoiceMeta | null) => Promise<UploadedAudio>;
   mentionSource?: MentionSource | null;
   /** Wiki page links: the `[[` picker and the links' titles (omit: the public page). */
   pageSource?: PageSource | null;
+  /** The `@` popover offers wiki pages below people too (task descriptions: the «Документы» section). */
+  mentionDocs?: boolean;
   /** API path of an image file (default `/api/files/{id}`; the public page passes its own route). */
   imagePath?: (fileId: string) => string;
+  /**
+   * Resolves the playable URL of an audio file (default: the app's authenticated file URL; the
+   * public page passes its own unauthenticated route — CBF-301).
+   */
+  audioSrc?: (fileId: string) => Promise<string>;
   /** Upload failed (toast); default: console. */
   onError?: (message: string) => void;
   /** Receives the editor API once it exists (export, focus); null on unmount. */
@@ -99,6 +137,8 @@ export interface WikiEditorProps {
   onKey?: (event: KeyboardEvent) => boolean;
   /** Smaller type for an editor inside a panel (task description: body text, tighter blocks). */
   compact?: boolean;
+  /** The page's inline comments (CBF-302): the marks and their clicks; omit — none (task descriptions). */
+  comments?: CommentMarkSource | null;
   className?: string;
 }
 

@@ -3,7 +3,7 @@ import { showNotification } from '../lib/notifyHold';
 import { toSource } from '../lib/notifyClick';
 import { useChatView } from '../features/chat/chatView';
 import { chatSound } from '../lib/chatSound';
-import { mentionsMe } from '../lib/mentions';
+import { mentionRolesOfMe, mentionsMe } from '../lib/mentions';
 import { achievementForMe } from '../lib/achievements';
 import { playSound } from '../lib/sounds';
 import { useInbox } from '../stores/inbox';
@@ -13,13 +13,13 @@ import { HOME, isDm } from '../stores/dms';
 import { effectiveNotify, useRooms } from '../stores/rooms';
 import { useSession } from '../stores/session';
 import { useUi } from '../stores/ui';
-import { memberName, rolesOf, useWorkspaces } from '../stores/workspaces';
+import { isGuest, memberName, rolesOf, useWorkspaces } from '../stores/workspaces';
 import { platform } from '../platform';
 import { onceAcrossTabs, type CrossTabDeps } from '../lib/crossTab';
 import { previewText } from '../features/chat/mentionText';
 import { roomLabel } from '../features/chat/roomLabel';
 import { t } from '../i18n';
-import { roomIconCardOf, systemPreview } from '../lib/recording';
+import { autorecordSkippedCardOf, roomIconCardOf, systemPreview } from '../lib/recording';
 import { contactSharedCardOf } from '../lib/contactRequest';
 import { callCardOf } from '../lib/callModel';
 
@@ -53,8 +53,10 @@ export function shouldNotify(m: Message, workspaceId: string, now = Date.now()):
   const rooms = useRooms.getState();
   const room = rooms.byId[m.roomId];
   const dm = isDm(room) || (!workspaceId && !room);
-  const authorRole = rolesOf(useWorkspaces.getState().byId[workspaceId], m.authorId);
-  const mention = dm || mentionsMe(m, myId, mayMentionAll(authorRole, m.authorId, room));
+  const ws = useWorkspaces.getState().byId[workspaceId];
+  const authorAll = mayMentionAll(rolesOf(ws, m.authorId), m.authorId, room);
+  // A role mention (ADR-0188) counts when I hold the role, as the server expands it.
+  const mention = dm || mentionsMe(m, myId, authorAll, mentionRolesOfMe(rolesOf(ws, myId), authorAll, room, isGuest(ws?.members[m.authorId])));
   const eff = effectiveNotify(m.roomId, rooms, now);
   const notify = levelNotifies({
     dm,
@@ -98,7 +100,7 @@ export function onIncomingMessage(m: Message, workspaceId: string, visible: bool
   // moves when it is seen).
   if (!visible) useRooms.getState().addUnread(m.roomId, m.id, mention);
   // The room picture changed (ADR-0092): counted, never a sound or a notification.
-  if (roomIconCardOf(m) || contactSharedCardOf(m)) return; // a contact share too (ADR-0100)
+  if (roomIconCardOf(m) || contactSharedCardOf(m) || autorecordSkippedCardOf(m)) return; // a contact share too (ADR-0100), and the autorecord's «no slot» line (ADR-0181)
   const system = !visible && notify && p.presence !== PresenceStatus.DND && ((mention && p.notifyMentions) || p.notifyAll);
   // A tab showing the chat claims the message even when it stays quiet, so another tab does
   // not notify about what is on screen.

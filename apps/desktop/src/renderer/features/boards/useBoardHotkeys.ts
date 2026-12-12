@@ -1,7 +1,7 @@
 import { BoardFeature } from '@calaba/protocol';
 import { useEffect } from 'react';
 import { featureOn } from '../../lib/boards/features';
-import { archiveTask, copyTaskKey, copyTaskLink, moveTask } from '../../services/boards';
+import { archiveTask, closeProjectScreen, copyTaskKey, copyTaskLink, moveTask } from '../../services/boards';
 import { IS_MAC } from '../../services/hotkeys';
 import { replaceNextNav } from '../../services/navHistory';
 import { taskPermsOf, useBoards } from '../../stores/boards';
@@ -89,7 +89,7 @@ function reveal(id: string): void {
   (document.querySelector(`[data-card="${id}"], [data-task="${id}"]:not([data-context])`) ?? document.querySelector(`[data-task="${id}"]`))?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
 }
 
-const VIEWS: ViewKind[] = ['kanban', 'list', 'timeline'];
+const VIEWS: ViewKind[] = ['kanban', 'list', 'timeline', 'calendar']; // V cycles the task views; «Проекты» has its own key (4)
 
 const MENU_FEATURE: Partial<Record<string, BoardFeature>> = {
   priority: BoardFeature.PRIORITY,
@@ -125,6 +125,7 @@ export function useBoardHotkeys(workspaceId: string, boardId: string): void {
         else if (step === 'closeTask') ui.openTask(null);
         else if (step === 'clearSelection') ui.clearSelection();
         else if (step === 'unfocus') ui.setFocused(null);
+        else if (ui.projectDocsOf) ui.setProjectDocsOf(null); // Esc leaves the project's documents list first
         else if (ui.archiveOf) ui.setArchiveOf(null); // Esc leaves the task archive first
         else ui.setActive(false);
         return;
@@ -156,16 +157,22 @@ export function useBoardHotkeys(workspaceId: string, boardId: string): void {
           case 'cycleView': {
             if (!board) return false;
             const cur = prefsOf(ui, boardId).kind;
-            // TIMELINE off (ADR-0058 §3): V cycles kanban ↔ list.
-            const views = featureOn(board.disabledFeatures, BoardFeature.TIMELINE) ? VIEWS : VIEWS.filter((v) => v !== 'timeline');
+            // A view of a switched-off feature is skipped (ADR-0058 §3): V cycles what is left.
+            const views = VIEWS.filter((v) => (v !== 'timeline' || featureOn(board.disabledFeatures, BoardFeature.TIMELINE)) && (v !== 'calendar' || featureOn(board.disabledFeatures, BoardFeature.DUE_DATE)));
             ui.setPrefs(boardId, { kind: views[(views.indexOf(cur) + 1) % views.length] ?? 'kanban' });
             return true;
           }
           case 'viewKanban':
           case 'viewList':
           case 'viewTimeline':
+          case 'viewCalendar':
+          case 'viewProjects':
             if (!board || (id === 'viewTimeline' && !featureOn(board.disabledFeatures, BoardFeature.TIMELINE))) return false;
-            ui.setPrefs(boardId, { kind: id === 'viewKanban' ? 'kanban' : id === 'viewList' ? 'list' : 'timeline' });
+            if (id === 'viewCalendar' && !featureOn(board.disabledFeatures, BoardFeature.DUE_DATE)) return false;
+            if (id === 'viewProjects' && !featureOn(board.disabledFeatures, BoardFeature.PROJECTS)) return false;
+            // The «Проекты» page replaces the project screen too (CBF-263): its fixed condition goes.
+            if (id === 'viewProjects' && ui.projectOf[workspaceId]) closeProjectScreen(workspaceId, boardId);
+            ui.setPrefs(boardId, { kind: id === 'viewKanban' ? 'kanban' : id === 'viewList' ? 'list' : id === 'viewTimeline' ? 'timeline' : id === 'viewCalendar' ? 'calendar' : 'projects' });
             return true;
           case 'up':
           case 'down':

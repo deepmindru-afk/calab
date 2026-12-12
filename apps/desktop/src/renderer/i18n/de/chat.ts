@@ -37,6 +37,7 @@ export const deChat: DictShape<typeof ruChat> = {
   'contact.sharedMine': 'Sie haben Ihren Kontakt mit {bot} geteilt: {fields}',
   'contact.sharedOther': '{name} hat seinen Kontakt mit {bot} geteilt: {fields}',
   'contact.preview': 'Kontakt an Bot gesendet',
+  'rec.autoSkipped': 'Aufzeichnung nicht gestartet: alle Plätze belegt',
   // feed
   'chat.today': 'Heute',
   'chat.yesterday': 'Gestern',
@@ -126,12 +127,16 @@ export const deChat: DictShape<typeof ruChat> = {
   'chat.notifyFailed': 'Benachrichtigungseinstellungen konnten nicht gespeichert werden',
   // mentions
   'chat.mentionUnknown': 'unbekannt',
+  'chat.mentionRoleGone': 'gelöschte Rolle',
+  'chat.mentionRole': 'Rolle',
   'chat.mentionEveryone': 'Alle im Raum benachrichtigen',
   'chat.mentionHere': 'Alle Online-Mitglieder benachrichtigen',
   'chat.mentionGuest': 'Gast',
   'chat.mentionOutsider': "Kein Zugriff – wir öffnen diese Karte",
   'chat.mentionOutsiderHint': 'Kann dieses Board nicht sehen: Durch die Erwähnung wird diese Karte für sie geöffnet',
   'chat.mentionList': 'Erwähnung',
+  'chat.mentionParticipants': 'Beteiligte der Aufgabe',
+  'chat.mentionOthers': 'Weitere',
   // mentions inbox (title bar)
   'chat.inboxLoadMore': 'Mehr anzeigen',
   'chat.inboxUnread': 'Ungelesen',

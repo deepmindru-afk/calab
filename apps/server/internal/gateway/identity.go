@@ -286,6 +286,12 @@ var eventScope = map[protoreflect.Name]bool{
 	"disk_item_upsert": true, "disk_item_remove": true,
 	// Wiki (ADR-0096 §8): workspace channel; routed to the page's viewers (WIKI_VIEW) by routeWiki.
 	"wiki_page_upsert": true, "wiki_page_remove": true,
+	// Comments of a wiki page (CBF-302): workspace channel, routed by routeWiki to members with
+	// WIKI_VIEW on the page; the notice is the addressed member's user channel only.
+	"wiki_page_comments_update": true, "wiki_page_comment_notice": false,
+	// CBF-303: the subscribers of a wiki page changed; workspace channel, routed like the other
+	// wiki events. WIKI_PAGE_NOTICE goes on the recipient's user channel (like a task notice).
+	"wiki_page_subscribers_update": true,
 	// A contact shared with a bot (ADR-0100): the bot's user channel only; routeUser drops it
 	// for people's sessions.
 	"contact_shared": false,
@@ -321,6 +327,8 @@ var eventScope = map[protoreflect.Name]bool{
 	"inbox_dismiss": false,
 	// The caller read inbox tasks on another device (ADR-0176): their user channel only.
 	"inbox_read": false,
+	// CBF-303: a wiki notice to its recipient, like the task notices' user channel.
+	"wiki_page_notice": false,
 	// The caller starred or unstarred a board (CBF-242): their user channel only; carries the
 	// workspace and the board, so it is lease-gated by that workspace like every scoped event.
 	"board_favorite_update": true,
@@ -328,7 +336,13 @@ var eventScope = map[protoreflect.Name]bool{
 	// board_favorite_update.
 	"board_hidden_update": true,
 	// Where the caller put boards in their own column (ADR-0180): like board_favorite_update.
-	"board_placement_update": true, "room_conversation": true,
+	"board_placement_update": true,
+	// The caller's own pinned board projects of a workspace changed (ADR-0184): like
+	// board_favorite_update — the user channel only, gated by that workspace.
+	"board_project_favorite_update": true, "room_conversation": true,
+	// The documents of a project changed (CBF-293): workspace channel; routed by routeBoards to
+	// the board's viewers, rows filtered per recipient by WIKI_VIEW.
+	"board_project_documents_update": true,
 }
 
 // knownScopedEvent: the variant is explicitly classified as workspace-scoped; an absent
@@ -607,7 +621,7 @@ func (h *Hub) enforceIdentitySession(ctx context.Context, s *Session) {
 		if err != nil {
 			continue
 		}
-		snap, err := workspaces.Snapshot(ctx, h.db.Q, h.cfg.Plans, row, s.user, member)
+		snap, err := workspaces.Snapshot(ctx, h.db.Q, h.cfg.Plans, h.cfg.CRR, row, s.user, member)
 		if err != nil {
 			continue
 		}

@@ -54,7 +54,7 @@ import { VoiceGate, rmsToDb } from '../lib/media/vad';
 import { denoiseMode, wakeDbFor } from '../lib/media/denoiseSleep';
 import { rnnoiseSupported } from '../lib/media/rnnoiseSupport';
 import { isMobileNow } from '../lib/mobile';
-import { playSound, routeCues } from '../lib/sounds';
+import { cuesLink, playSound, routeCues } from '../lib/sounds';
 import { SeatCues, joinLeaveCue, joinLeaveSoundMax, type SeatVerdict } from '../lib/media/joinLeaveSound';
 import { PttRelease } from '../lib/pttRelease';
 import { SpeakingDebouncer, speakingUserIds } from '../lib/speaking';
@@ -101,6 +101,7 @@ import { SilentVoiceWatch, type SilentStep, type VoiceFlow } from '../lib/silent
 import { SELF_SYNC_LAG_MS, SelfStateSync, type SelfFlags } from '../lib/selfStateSync';
 import { CONNECT_STUCK_MS, ConnectWatchdog, DISCONNECT_WAIT_MS, RECONNECT_STUCK_MS, STOP_STREAM_WAIT_MS, TEARDOWN_WAIT_MS, reconnectVerdict, rejectAfter, settleWithin, type ConnectStage, type StuckKind } from '../lib/voiceWatchdog';
 import { annot } from './annot';
+import { presentFrameOverlay } from './streamFrame';
 import { VoiceCompanion, WATCH_TOPIC, isSoleConnection, type CompanionDetach } from './voiceCompanion';
 import { ANNOT_TOPIC } from '../lib/annot/codec';
 import { CameraController, cameraGrantMissing } from './camera';
@@ -904,7 +905,7 @@ class VoiceEngine {
       }
       // Back in after a lost connection (the rejoin cycle) or a reload: «reconnect», else «join».
       const cue = quiet || this.resumedJoin ? 'reconnect' : 'join';
-      if (cue === 'join' || !this.cuesQuiet()) playSound(cue);
+      if (cue === 'join' || !this.cuesQuiet()) playSound(cue, { own: true });
       this.resumedJoin = false;
       this.syncTray();
       this.afterLinkBack(quiet ? 'rejoined' : 'connected');
@@ -1194,7 +1195,7 @@ class VoiceEngine {
     this.camerasPrimed = !this.companionNeeded(roomId);
     this.syncCompanion();
     const cue = quiet || this.resumedJoin ? 'reconnect' : 'join';
-    if (cue === 'join' || !this.cuesQuiet()) playSound(cue);
+    if (cue === 'join' || !this.cuesQuiet()) playSound(cue, { own: true });
     this.resumedJoin = false;
     this.pushNativeControls();
     this.syncTray();
@@ -1262,7 +1263,7 @@ class VoiceEngine {
       patch.phase = phase;
       if (phase === 'reconnecting' && v.phase === 'connected' && !this.cuesQuiet()) playSound('disconnect');
       if (phase === 'connected' && v.phase === 'reconnecting') {
-        if (!this.cuesQuiet()) playSound('reconnect');
+        if (!this.cuesQuiet()) playSound('reconnect', { own: true });
         setLink({ attempts: 0, blockedHost: null });
       }
     }
@@ -2099,7 +2100,7 @@ class VoiceEngine {
     this.refreshStreams();
     this.refreshCameras();
     this.camerasPrimed = true;
-    playSound('reconnect');
+    playSound('reconnect', { own: true });
     this.syncTray();
   }
 
@@ -2317,7 +2318,7 @@ class VoiceEngine {
     // My own leave / hang-up: the heavier «disconnect» cue (others leaving play «leave»).
     // A native-audio join has no web cue after it (ADR-0149 §5): native is releasing the session,
     // and a WebKit <audio> now would take it; v1 skips the cue there.
-    if (sound && room && !this.cuesQuiet()) playSound('disconnect');
+    if (sound && room && !this.cuesQuiet()) playSound('disconnect', { own: true });
     this.syncTray();
   }
 
@@ -2343,7 +2344,7 @@ class VoiceEngine {
           setVoice({ phase: 'reconnecting' });
         } else if (st === ConnectionState.Connected) {
           this.lkReconnectingSince = null;
-          if (was === 'reconnecting' && !this.cuesQuiet()) playSound('reconnect');
+          if (was === 'reconnecting' && !this.cuesQuiet()) playSound('reconnect', { own: true });
           setVoice({ phase: 'connected' });
           setLink({ attempts: 0, blockedHost: null });
         }
@@ -3889,7 +3890,7 @@ class VoiceEngine {
     const wasCamera = useVoice.getState().camera === 'on';
     const serverMuted = useVoice.getState().serverMuted;
     log.info('voice: moved by a moderator, reconnecting to the target room');
-    playSound('moved');
+    playSound('moved', { own: true });
     this.announceMove(ev, wasStreaming, wasCamera);
     // Like a join: the latest intent, stops a pending rejoin. mute / deafen / PTT stay in the
     // voice store (teardown keeps them) and are applied to the new mic; the stream is not
@@ -3936,7 +3937,7 @@ class VoiceEngine {
     if (this.nativeRoom && this.roomId === fromRoomId && fromRoomId !== toRoomId) {
       this.roomId = toRoomId;
       setVoice({ roomId: toRoomId, workspaceId });
-      playSound('moved');
+      playSound('moved', { own: true });
       // The server took the companion out of the old room: a new one for the new room.
       this.syncCompanion();
       this.syncTray();
@@ -3945,7 +3946,7 @@ class VoiceEngine {
     if (!this.room || this.roomId !== fromRoomId || fromRoomId === toRoomId) return;
     this.roomId = toRoomId;
     setVoice({ roomId: toRoomId, workspaceId });
-    playSound('moved');
+    playSound('moved', { own: true });
     this.syncTray();
     this.clearMoveTimer();
     const room = this.room;
@@ -4205,9 +4206,10 @@ class VoiceEngine {
             // Ended outside the app (the OS «Stop sharing», the window closed).
             this.screen = null;
             annot.presenting(null);
+            presentFrameOverlay(null);
             setVoice({ myStream: null });
             this.refreshStreams();
-            playSound('streamEnd');
+            playSound('streamEnd', { own: true });
           }
         },
         captured,
@@ -4227,10 +4229,13 @@ class VoiceEngine {
         if (line) log.info(line);
       });
       this.viewers.set(share.video.sid ?? '', new Set());
-      // Whole screen: the annotation overlay may cover it (ADR-0028); a window: preview only. An
-      // empty display id (Windows, issue #102) still goes: main resolves a single display itself.
+      // Whole screen: the annotation overlay may cover it (ADR-0028) and the frame marks what is
+      // on air (CBF-275); a window: preview only. An empty display id (Windows, issue #102) still
+      // goes: main resolves a single display itself.
       const src = opts.source;
-      annot.presenting(share.video.sid ?? null, src.id.startsWith('screen:') ? { sourceId: src.id, displayId: src.displayId ?? '' } : null);
+      const screenTarget = src.kind === 'screen' ? { sourceId: src.id, displayId: src.displayId ?? '' } : null;
+      annot.presenting(share.video.sid ?? null, screenTarget);
+      presentFrameOverlay(screenTarget);
       const audio = share.audioProblem
         ? reportMediaError(share.audioProblem.raw, 'streamAudio', share.audioProblem.code === 'no-loopback' ? 'no-loopback' : undefined)
         : null;
@@ -4238,7 +4243,7 @@ class VoiceEngine {
         myStream: { sourceName: share.sourceName, preset, hasAudio: share.audio !== null, audioError: audio?.text ?? null, viewers: 0 },
       });
       this.refreshStreams();
-      playSound('streamStart');
+      playSound('streamStart', { own: true });
       if (preset !== opts.preset) toast.info(t('mediaErr.stream.limited'));
     } catch (err) {
       log.error('stream start failed', err);
@@ -4290,9 +4295,10 @@ class VoiceEngine {
     this.screen = null;
     if (s) this.viewers.delete(s.video.sid ?? '');
     if (s) annot.presenting(null);
+    if (s) presentFrameOverlay(null);
     setVoice({ myStream: null });
     if (s) this.refreshStreams();
-    if (s && sound) playSound('streamEnd');
+    if (s && sound) playSound('streamEnd', { own: true });
     if (s) await s.stop();
   }
 
@@ -4537,6 +4543,8 @@ class VoiceEngine {
 
   /** The voice link's outage (connected → reconnecting → connected) is logged once it is back; no toast (#255). */
   private onPhaseChange(phase: VoicePhase, was: VoicePhase): void {
+    // The room cues follow the link: the resync after a (re)connect is not voiced (CBF-291).
+    cuesLink(phase);
     if (phase === 'reconnecting' && was === 'connected') {
       this.linkDownAt ??= Date.now();
       return;

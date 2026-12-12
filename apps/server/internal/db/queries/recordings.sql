@@ -27,8 +27,8 @@ SELECT pg_advisory_xact_lock(hashtext('room_recordings.start'));
 SELECT count(*) FROM room_recordings WHERE status IN ('pending', 'recording');
 
 -- name: InsertRecording :one
-INSERT INTO room_recordings (id, workspace_id, room_id, started_by, file)
-VALUES ($1, $2, $3, $4, $5)
+INSERT INTO room_recordings (id, workspace_id, room_id, started_by, auto, file)
+VALUES ($1, $2, $3, $4, $5, $6)
 RETURNING *;
 
 -- name: GetRecording :one
@@ -135,8 +135,29 @@ WHERE id = $1 AND status = 'failed' AND processing_since IS NULL
   AND file <> '' AND file_deleted_at IS NULL AND size_bytes > 0 AND deleted_at IS NULL
 RETURNING *;
 
+-- name: RetranscribeRecording :one
+-- «Перезапустить транскрибацию и саммари» (CBF-280): a finished recording (done, or failed after
+-- GPTunneL saw the file) is sent to GPTunneL again as a new recording there — a new client_id,
+-- like ReuploadRecording, so the create does not return the old one. The audio may come from the
+-- kept attachment (file_id: a done recording's only copy) or the local file; the summary and
+-- transcript stored here stay until the new run's result replaces them (SetRecordingResult). The
+-- superseded GPTunneL recording is remembered in prev_gptunnel_id and deleted there once the new
+-- result is in; web_url keeps pointing at it until the new recording replaces it. A pending
+-- result job is cancelled (result_state leaves 'pending', so it no longer claims the row).
+UPDATE room_recordings SET status = 'uploading', prev_gptunnel_id = gptunnel_id, gptunnel_id = '',
+    next_at = now(), attempts = 0, error = '', reuploads = reuploads + 1, reupload_at = now(),
+    result_state = 'unavailable', result_next_at = NULL, updated_at = now()
+WHERE id = $1 AND deleted_at IS NULL AND status IN ('done', 'failed')
+  AND (file_id IS NOT NULL OR (file <> '' AND file_deleted_at IS NULL AND size_bytes > 0))
+RETURNING *;
+
 -- name: SetRecordingMessage :exec
 UPDATE room_recordings SET message_id = $2 WHERE id = $1;
+
+-- name: LockRecording :one
+-- The row under its lock for the rest of the transaction: the first chat card of a recording is
+-- posted once (recording.card).
+SELECT * FROM room_recordings WHERE id = $1 FOR UPDATE;
 
 -- name: ListRecordingFilesToDelete :many
 -- Local files no longer needed: done (once its audio was attached or given up), deleted, or
@@ -172,7 +193,8 @@ RETURNING *;
 -- name: SetRecordingResult :one
 -- The result job ended: ready (with whatever GPTunneL gave) or unavailable. transcript_text is
 -- the segments' texts one per line (unified search, ADR-0062; same expression as
--- BackfillTranscriptText); NULL without a transcript.
+-- BackfillTranscriptText); NULL without a transcript. A GPTunneL recording the result supersedes
+-- (prev_gptunnel_id of a re-run, CBF-280) is no longer needed: the handler deletes it there.
 UPDATE room_recordings SET summary = sqlc.arg('summary'), language = sqlc.arg('language'),
     transcript_json = sqlc.narg('transcript_json')::jsonb, speakers_json = sqlc.narg('speakers_json')::jsonb,
     transcript_text = CASE WHEN sqlc.narg('transcript_json')::jsonb IS NULL THEN NULL ELSE coalesce((
@@ -180,7 +202,7 @@ UPDATE room_recordings SET summary = sqlc.arg('summary'), language = sqlc.arg('l
         FROM jsonb_array_elements(CASE WHEN jsonb_typeof(sqlc.narg('transcript_json')::jsonb) = 'array'
                                        THEN sqlc.narg('transcript_json')::jsonb ELSE '[]'::jsonb END)
              WITH ORDINALITY AS s (seg, ord)), '') END,
-    result_state = sqlc.arg('result_state'), result_next_at = NULL, updated_at = now()
+    result_state = sqlc.arg('result_state'), result_next_at = NULL, prev_gptunnel_id = '', updated_at = now()
 WHERE id = sqlc.arg('id') AND result_state = 'pending' AND deleted_at IS NULL
 RETURNING *;
 
@@ -209,9 +231,10 @@ SELECT language, transcript_json, speakers_json FROM room_recordings
 WHERE id = $1 AND room_id = $2 AND deleted_at IS NULL AND transcript_json IS NOT NULL;
 
 -- name: ListExpiredRecordingAudio :many
--- Audio attachments of done recordings older than RECORDING_KEEP_DAYS.
+-- Audio attachments of done recordings older than RECORDING_KEEP_DAYS. Not one being re-run
+-- (CBF-280): while it uploads / processes, the attachment is the audio the re-run sends.
 SELECT * FROM room_recordings
-WHERE file_id IS NOT NULL AND done_at < sqlc.arg('before')
+WHERE file_id IS NOT NULL AND done_at < sqlc.arg('before') AND status IN ('done', 'failed')
 ORDER BY done_at
 LIMIT 100;
 
@@ -223,9 +246,13 @@ RETURNING *;
 -- name: DeleteRecording :one
 -- «Удалить запись» (docs/09 #50): the row stays for its card; the result, the audio link and any
 -- pending work go. An upload / poll in flight is ended as failed ('deleted'). The speech
--- timeline and the matched speakers go too (ADR-0169).
+-- timelines (the clients' and the recorder's, ADR-0181 addendum 2026-12-08) and the matched
+-- speakers go too (ADR-0169).
 WITH speech AS (
     DELETE FROM room_recording_speech WHERE recording_id = $1 AND EXISTS (
+        SELECT 1 FROM room_recordings x WHERE x.id = $1 AND x.deleted_at IS NULL AND x.status NOT IN ('pending', 'recording'))
+), track AS (
+    DELETE FROM room_recording_track_speech WHERE recording_id = $1 AND EXISTS (
         SELECT 1 FROM room_recordings x WHERE x.id = $1 AND x.deleted_at IS NULL AND x.status NOT IN ('pending', 'recording'))
 )
 UPDATE room_recordings SET deleted_at = now(), deleted_by = sqlc.narg('deleted_by')::uuid,
@@ -310,6 +337,16 @@ SELECT EXISTS (
     SELECT 1 FROM room_recordings
     WHERE room_id = $1 AND stop_reason = 'user' AND stopped_at >= sqlc.arg('since')::timestamptz
 )::boolean;
+
+-- name: AutoRecordingFailures :one
+-- ADR-0181 §2: the meeting autorecords of the current call (since = its start) that failed — the
+-- egress did not start, or it ended by itself (or was lost) while the call went on, at any time
+-- after the start (a call that ended starts a new `since`) —, and when the last of them began: the
+-- backoff of the next attempt.
+SELECT count(*)::int AS failures, coalesce(max(started_at), sqlc.arg('since')::timestamptz)::timestamptz AS last
+FROM room_recordings
+WHERE room_id = $1 AND auto AND started_at >= sqlc.arg('since')::timestamptz
+  AND (error = 'recorder_failed' OR stop_reason IN ('egress', 'lost'));
 
 -- name: ListMeetingAutorecordRooms :many
 -- Temporary voice rooms with the meeting autorecord on (their own setting, else the workspace's;

@@ -35,6 +35,7 @@ type Handlers struct {
 	db     *db.DB
 	events events.Publisher
 	plans  *plans.Service // voice tier cap of the plan (ADR-0024); nil = none
+	crr    *crr.Policy    // the recording rule's switches (ADR-0181 §10, WithCRR); nil = nothing recorded
 	// Meetings: the calendar side of temporary rooms (ADR-0044); nil = no meetings.
 	Meetings Meetings
 	// PublicURL: the app's public address, for the link of a temporary room.
@@ -47,6 +48,15 @@ type Handlers struct {
 	System SystemCreated
 	// Temp are the limits of temporary rooms (CBF-38); the zero value means the defaults.
 	Temp TempLimits
+	// Conversations finishes the deletion of a deleted room's recorded conversations (ADR-0181
+	// §12.1: audio, quota, rows); nil = left to the retention pass.
+	Conversations RoomConversations
+}
+
+// RoomConversations is the recording pipeline's side of a room deletion (conversations.Service;
+// an interface because conversations imports rooms).
+type RoomConversations interface {
+	Purge(ctx context.Context, ids []uuid.UUID)
 }
 
 // SystemCreated publishes MESSAGE_CREATE for a system message inserted in a transaction
@@ -60,6 +70,9 @@ func NewHandlers(d *db.DB, ev events.Publisher) *Handlers { return &Handlers{db:
 
 // WithPlans makes room media settings respect the workspace plan's voice tier cap.
 func (h *Handlers) WithPlans(p *plans.Service) *Handlers { h.plans = p; return h }
+
+// WithCRR gives the handlers the deployment's side of the recording rule (Room.recording_mode).
+func (h *Handlers) WithCRR(p *crr.Policy) *Handlers { h.crr = p; return h }
 
 // storedAudio is a room's own voice bitrate (0 = the workspace default).
 func storedAudio(v *int32) uint32 {
@@ -88,9 +101,9 @@ func (h *Handlers) Routes(mux httpx.Router, wrap func(http.Handler) http.Handler
 // with their newest live message as a list preview (WorkspaceSnapshot.room_last_messages,
 // ADR-0073 §5): room id -> preview, rooms without live messages absent. VIEW_ROOM is also the
 // right to read a room's history (ReadAccess), so every visible room gets its preview.
-func Visible(ctx context.Context, q *sqlc.Queries, ws sqlc.Workspace, m perm.Member) ([]*v1.Room, map[string]*v1.DmLastMessage, error) {
+func Visible(ctx context.Context, q *sqlc.Queries, pol *crr.Policy, ws sqlc.Workspace, m perm.Member) ([]*v1.Room, map[string]*v1.DmLastMessage, error) {
 	var last map[string]*v1.DmLastMessage
-	rs, err := visible(ctx, q, ws, m, &last)
+	rs, err := visible(ctx, q, pol, ws, m, &last)
 	return rs, last, err
 }
 
@@ -105,7 +118,7 @@ func lastMessage(l sqlc.LastMessagesRow) *v1.DmLastMessage {
 
 // VisibleIDs returns the ids of rooms userID can see (no last-message lookup).
 func VisibleIDs(ctx context.Context, q *sqlc.Queries, ws sqlc.Workspace, m perm.Member) ([]uuid.UUID, error) {
-	rs, err := visible(ctx, q, ws, m, nil)
+	rs, err := visible(ctx, q, nil, ws, m, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -119,7 +132,7 @@ func VisibleIDs(ctx context.Context, q *sqlc.Queries, ws sqlc.Workspace, m perm.
 // VisibleBits returns the member's effective bits in every room they can see (ADR-0038: which
 // meetings they see and may edit), without the last-message lookup.
 func VisibleBits(ctx context.Context, q *sqlc.Queries, ws sqlc.Workspace, m perm.Member) (map[uuid.UUID]perm.Bits, error) {
-	rs, err := visible(ctx, q, ws, m, nil)
+	rs, err := visible(ctx, q, nil, ws, m, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -132,7 +145,7 @@ func VisibleBits(ctx context.Context, q *sqlc.Queries, ws sqlc.Workspace, m perm
 
 // visible lists the rooms m can see; with last set it also fills Room.last_message_* and
 // *last with the previews (one LastMessages query for all the rooms).
-func visible(ctx context.Context, q *sqlc.Queries, ws sqlc.Workspace, m perm.Member, last *map[string]*v1.DmLastMessage) ([]*v1.Room, error) {
+func visible(ctx context.Context, q *sqlc.Queries, pol *crr.Policy, ws sqlc.Workspace, m perm.Member, last *map[string]*v1.DmLastMessage) ([]*v1.Room, error) {
 	rows, err := q.ListRooms(ctx, ws.ID)
 	if err != nil {
 		return nil, err
@@ -145,7 +158,7 @@ func visible(ctx context.Context, q *sqlc.Queries, ws sqlc.Workspace, m perm.Mem
 	for _, o := range ovRows {
 		byRoom[o.RoomID] = append(byRoom[o.RoomID], o)
 	}
-	defaults, env := pbconv.WorkspaceDefaults(ws), crr.EnvOf(ctx, ws)
+	defaults, env := pbconv.WorkspaceDefaults(ws), pol.EnvOf(ctx, ws)
 	out := make([]*v1.Room, 0, len(rows))
 	ids := make([]uuid.UUID, 0, len(rows))
 	for _, r := range rows {
@@ -449,7 +462,7 @@ func (h *Handlers) create(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	pb := pbconv.Room(room, pbconv.WorkspaceDefaults(ws), ovs, crr.EnvOf(r.Context(), ws))
+	pb := pbconv.Room(room, pbconv.WorkspaceDefaults(ws), ovs, h.crr.EnvOf(r.Context(), ws))
 	h.events.Workspace(r.Context(), wsID, &v1.DispatchEvent{Event: &v1.DispatchEvent_RoomCreate{RoomCreate: &v1.RoomCreate{Room: pb}}})
 	httpx.Write(w, http.StatusCreated, &v1.CreateRoomResponse{Room: pb})
 	return nil
@@ -471,7 +484,7 @@ func (h *Handlers) list(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	rooms, _, err := Visible(r.Context(), h.db.Q, ws, m)
+	rooms, _, err := Visible(r.Context(), h.db.Q, h.crr, ws, m)
 	if err != nil {
 		return err
 	}
@@ -481,11 +494,11 @@ func (h *Handlers) list(w http.ResponseWriter, r *http.Request) error {
 
 // load returns the wire room (effective media + overrides).
 func (h *Handlers) load(ctx context.Context, q *sqlc.Queries, room sqlc.Room) (*v1.Room, error) {
-	return Load(ctx, q, room)
+	return Load(ctx, q, h.crr, room)
 }
 
 // Load returns the wire room (effective media + overrides), as sent in ROOM_UPDATE.
-func Load(ctx context.Context, q *sqlc.Queries, room sqlc.Room) (*v1.Room, error) {
+func Load(ctx context.Context, q *sqlc.Queries, pol *crr.Policy, room sqlc.Room) (*v1.Room, error) {
 	if room.WorkspaceID == nil {
 		return pbconv.DMRoom(room), nil
 	}
@@ -497,7 +510,7 @@ func Load(ctx context.Context, q *sqlc.Queries, room sqlc.Room) (*v1.Room, error
 	if err != nil {
 		return nil, err
 	}
-	return pbconv.Room(room, pbconv.WorkspaceDefaults(ws), ovs, crr.EnvOf(ctx, ws)), nil
+	return pbconv.Room(room, pbconv.WorkspaceDefaults(ws), ovs, pol.EnvOf(ctx, ws)), nil
 }
 
 func (h *Handlers) get(w http.ResponseWriter, r *http.Request) error {
@@ -780,13 +793,32 @@ func (h *Handlers) delete(w http.ResponseWriter, r *http.Request) error {
 		httpx.NoContent(w)
 		return nil
 	}
-	// A permanent room: archived and hidden for good (unchanged).
-	n, err := db.GuardValue(r.Context(), h.db, func(guarded *sqlc.Queries) (int64, error) { return guarded.ArchiveRoom(r.Context(), roomID) })
+	// A permanent room: archived and hidden for good. Its recorded conversations (ADR-0181) are
+	// deleted with it in the same commit — under the intake's room lock, so no phrase opens a new
+	// one after — and their audio leaves the store and the quota right after (Conversations.Purge;
+	// what fails, the retention pass).
+	var n int64
+	var gone []uuid.UUID
+	actor := auth.MustFromContext(r.Context()).UserID
+	err = h.db.Tx(r.Context(), func(q *sqlc.Queries) error {
+		if err := q.CrrLockRoom(r.Context(), roomID); err != nil {
+			return err
+		}
+		var err error
+		if n, err = q.ArchiveRoom(r.Context(), roomID); err != nil || n == 0 {
+			return err
+		}
+		gone, err = q.CrrMarkRoomConversationsDeleted(r.Context(), sqlc.CrrMarkRoomConversationsDeletedParams{RoomID: roomID, Actor: &actor})
+		return err
+	})
 	if err != nil {
 		return err
 	}
 	if n == 0 {
 		return httpx.NotFound("room")
+	}
+	if len(gone) > 0 && h.Conversations != nil {
+		go h.Conversations.Purge(context.WithoutCancel(r.Context()), gone)
 	}
 	h.events.Workspace(r.Context(), acc.WorkspaceID, &v1.DispatchEvent{Event: &v1.DispatchEvent_RoomDelete{
 		RoomDelete: &v1.RoomDelete{WorkspaceId: acc.WorkspaceID.String(), RoomId: roomID.String()},

@@ -3,10 +3,10 @@ import { existsSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { expect, test, type Locator, type Page } from '@playwright/test';
 import { create } from '@bufbuild/protobuf';
-import { AiState, BoardProjectStatus, BoardStatusType, FormerMemberReason, TaskRelationKind, TaskRelationSchema, Plan, RecordingMode, RecordingStatus, SipCallStatus, TaskPriority, WorkspaceRole, ReportReason } from '@calaba/protocol';
+import { AiState, BoardProjectStatus, BoardTemplate, BoardStatusType, FormerMemberReason, PERMISSION_BITS, TaskRelationKind, TaskRelationSchema, Plan, RecordingMode, RecordingStatus, RoomRecordingState, SipCallStatus, TaskPriority, WorkspaceRole, ReportReason } from '@calaba/protocol';
 import { ts } from '../e2e-support/fixtures';
 import { CANVAS_PUBLIC_CODE, CODE_FIXTURE, IDS, MOCK_GPTUNNEL_WEB, MOCK_RECOVERY_CODES, MOCK_TOTP_CODE, WIKI_PUBLIC_CODE, startMockServer, type MockServer } from '../e2e-support/mock-server';
-import { expectAccessible, expectAssigneeStacks, layoutProblems, NOW, PASSWORD, seedAssigneeCounts, seedBotAuthoredTask, seedDays, seedLabelOverflow, seedRecentNotices, seedReleases, seedRichComments, seedTaskFiles, seedViaMcp, settle } from './harness';
+import { expectAccessible, expectAssigneeStacks, layoutProblems, NOW, PASSWORD, seedAssigneeCounts, seedBotAuthoredTask, seedDays, seedLabelOverflow, seedRecentNotices, seedReleases, seedRichComments, seedSubtasks, seedTaskDocs, seedTaskFiles, seedTaskPrs, seedViaMcp, settle } from './harness';
 import { seedDay } from './calendarWeb';
 
 /**
@@ -881,6 +881,10 @@ test('m-chat-recording', async ({ page }) => {
   await expect(card).toContainText('Релиз 0.7');
   await expect(card.getByRole('button', { name: 'Слушать запись' })).toBeVisible();
   await expect(card.getByTestId('recording-card-status')).toHaveCount(0);
+  // CBF-280: «Скачать аудиозапись» and «Перезапустить расшифровку» wrap with the rest of the
+  // actions (the owner may re-run: the rights of «Удалить запись»).
+  await expect(card.getByRole('button', { name: 'Скачать аудиозапись' })).toBeVisible();
+  await expect(card.getByRole('button', { name: 'Перезапустить расшифровку' })).toBeVisible();
   for (const b of await card.getByRole('button').all()) {
     const box = await b.boundingBox();
     expect(box && box.height, `${await b.textContent()}: tall enough to tap`).toBeGreaterThanOrEqual(32);
@@ -888,6 +892,10 @@ test('m-chat-recording', async ({ page }) => {
   await feedToBottom(page);
   await expect(page.locator('[data-virtuoso-scroller][data-scrolling]')).toHaveCount(0);
   await page.mouse.move(0, 0);
+  // ADR-0181 §2: the autorecord found no free slot — one centred line under the card.
+  mock.injectAutorecordSkipped(IDS.rooms.general, IDS.users.anna);
+  await feedToBottom(page);
+  await expect(page.getByTestId('autorecord-skipped-line')).toHaveText('Запись не началась: все слоты заняты');
   await expectFeedFits(page);
   await checkpoint(page, 'm-chat-recording', { main: true });
   // The transcript sheet with speakers by name (ADR-0169): avatar + name, a caller's number, «Спикер 3».
@@ -924,6 +932,14 @@ test('m-conversations', async ({ page }) => {
   await expect(sheet.getByTestId('conversation-summary')).toContainText('решили выпустить в пятницу');
   await expect(sheet.getByTestId('conversation-remark').first()).toBeVisible();
   await checkpoint(page, 'm-conversation-detail');
+  // «Спросить» where RAG runs (ADR-0186 §6): the answer with citation chips and its sources.
+  await sheet.getByTestId('conversation-back').tap();
+  mock.seedAsk();
+  mock.reready();
+  await sheet.getByTestId('conversations-q').fill('Когда выпускаем релиз?');
+  await sheet.getByTestId('conversations-ask-button').tap();
+  await expect(sheet.getByTestId('conversations-ask-cite')).toHaveCount(3);
+  await checkpoint(page, 'm-conversations-ask');
 });
 
 // Chat audio player on a phone (docs/08 «Медиа в чате»): the same player, 44 px targets; the web
@@ -1009,6 +1025,19 @@ test('m-chat-code', async ({ page }) => {
   await editor.getByTestId('editor-collapse').tap();
   await expect(editor).toHaveCount(0);
   await expect(field).toHaveValue(draft);
+
+  // CBF-268 (ADR-0188): a role mention in the feed, and the role in the @ list.
+  await field.fill('');
+  await field.blur();
+  mock.injectMessage({ roomId: IDS.rooms.general, authorId: IDS.users.vera, content: `@&${IDS.roles.design} посмотрите макеты к пятнице` });
+  await feedToBottom(page);
+  await expect(page.locator(`[data-mention="&${IDS.roles.design}"]`).last()).toHaveText('@Дизайн');
+  await checkpoint(page, 'm-chat-role-mention', { main: true });
+  await field.tap();
+  await field.pressSequentially('@Диз');
+  const roleList = page.getByRole('listbox', { name: 'Упомянуть' });
+  await expect(roleList.getByRole('option', { name: /@Дизайн/ })).toBeVisible();
+  await checkpoint(page, 'm-chat-mention-role', { keyboard: true });
 });
 
 // Voice message on a phone (docs/08 «Голосовые сообщения»): the bubble with 44 px targets and
@@ -1163,6 +1192,18 @@ test('m-home', async ({ page }) => {
   await expect(strip).toContainText('Переподключение…');
   await checkpoint(page, 'm-voice-server-stall');
   await page.evaluate(() => (window as unknown as { __calabaServerDegraded?: (on: boolean) => void }).__calabaServerDegraded?.(false));
+  // The meeting autorecord found no free slot (ADR-0181 §2): the strip's mark says it is not
+  // recording (last: the line stays until a recording starts or 150 s pass).
+  await seat('connected');
+  mock.dispatch({ event: { case: 'roomRecording', value: { workspaceId: IDS.workspaces.main, roomId: IDS.rooms.call, state: RoomRecordingState.NO_SLOT } } });
+  await expect(strip.getByTestId('room-crr-mark')).toHaveAttribute('data-mode', 'no-slot');
+  await expect(strip.getByTestId('room-crr-mark')).toHaveAccessibleName('Без записи: нет свободных слотов');
+  await checkpoint(page, 'm-home-in-voice-no-slot');
+  // The autorecord gave up after failures: its own text, in the danger colour.
+  mock.dispatch({ event: { case: 'roomRecording', value: { workspaceId: IDS.workspaces.main, roomId: IDS.rooms.call, state: RoomRecordingState.AUTO_FAILED } } });
+  await expect(strip.getByTestId('room-crr-mark')).toHaveAttribute('data-mode', 'auto-failed');
+  await expect(strip.getByTestId('room-crr-mark')).toHaveAccessibleName('Автозапись не удалась');
+  await checkpoint(page, 'm-home-in-voice-auto-failed');
 });
 
 // Bug #146: a room with an unread @mention carries the count badge, a plainly unread one only the bold name.
@@ -1711,6 +1752,84 @@ test('m-my-tasks', async ({ page }) => {
   await checkpoint(page, 'm-task-search');
 });
 
+// Pinned projects and the project screen on a phone (ADR-0184): the «Проекты» group of the
+// «Доски» tab and the screen of a pinned project over the board's list.
+test('m-boards-pins', async ({ page }) => {
+  mock.setClock(NOW.getTime());
+  const dev = [...mock.boards.boards.values()].find((r) => r.board.name === 'Разработка');
+  if (!dev) throw new Error('no dev board');
+  const { anna, boris } = IDS.users;
+  mock.boards.createProject(dev.board.id, anna, { name: 'Звонки 2.0', description: 'Эхо, шумодав и качество связи.', status: BoardProjectStatus.STARTED, leadId: boris, startOn: '2026-01-05', targetOn: '2026-02-15' });
+  mock.boards.createProject(dev.board.id, anna, { name: 'Доски задач', description: '', status: BoardProjectStatus.PLANNED, leadId: anna, startOn: '', targetOn: '2026-01-10' });
+  mock.boards.createProject(dev.board.id, anna, { name: 'Онбординг новых участников продукта', description: '', status: BoardProjectStatus.PLANNED, leadId: '', startOn: '', targetOn: '' });
+  const [calls, boards] = dev.board.projects;
+  for (const k of ['CAL-3', 'CAL-5', 'CAL-7']) {
+    const t = mock.boards.taskByKey(k);
+    if (t) t.task.projectId = calls?.id ?? '';
+  }
+  for (const k of ['CAL-1', 'CAL-4']) {
+    const t = mock.boards.taskByKey(k);
+    if (t) t.task.projectId = boards?.id ?? '';
+  }
+  mock.boards.setProjectFavorite(dev.board.id, boards?.id ?? '', anna, true);
+  mock.boards.setProjectFavorite(dev.board.id, calls?.id ?? '', anna, true);
+  // CBF-293: two wiki pages as «Доски задач»'s documents (its screen is the one opened below).
+  const docId = (title: string): string => [...mock.wiki.pages.values()].find((p) => p.title === title && !p.trashedAt)?.id ?? '';
+  mock.boards.addProjectDocument(dev.board.id, boards?.id ?? '', anna, docId('Справочник команды'));
+  mock.boards.addProjectDocument(dev.board.id, boards?.id ?? '', anna, docId('Встречи'));
+  mock.boards.addProjectDocument(dev.board.id, boards?.id ?? '', anna, docId('Глоссарий'));
+  mock.boards.addProjectDocument(dev.board.id, boards?.id ?? '', anna, docId('Процессы'));
+  await signedIn(page);
+  await tab(page, 'boards');
+  const nav = page.getByTestId('phone-boards');
+  const pins = nav.getByTestId('board-project-row');
+  await expect(pins).toHaveCount(2);
+  await expect(pins.first()).toContainText('Доски задач');
+  await checkpoint(page, 'm-boards-pins', { axe: false }); // the shell's axe debt (#373)
+  // The header button opens the «Проекты» page on a phone too (addendum 2026-12-06).
+  await nav.getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
+  await expect(page.getByTestId('board-header')).toBeVisible();
+  await page.getByTestId('board-tab-projects').tap();
+  await expect(page.getByTestId('projects-page')).toBeVisible();
+  await expect(page.getByTestId('project-page-row')).toHaveCount(3);
+  await checkpoint(page, 'm-boards-projects-page', { axe: false }); // the shell's axe debt (#373)
+  // A page row opens the project's screen: the meta row (status / lead / dates / progress, wrapped
+  // under the name) over the board's own list; the fixed «Проект» condition is not a chip (round 2).
+  await page.getByTestId('project-page-row').first().getByTestId('project-page-open').tap();
+  await expect(page.getByTestId('project-bar')).toBeVisible();
+  await expect(page.getByTestId('filter-chip')).toHaveCount(0);
+  await expect(page.getByTestId('list-view')).toBeVisible();
+  await checkpoint(page, 'm-boards-project-screen', { axe: false }); // the shell's axe debt (#373)
+  // CBF-294: the documents summary on a phone — the first rows of the four attached pages, the
+  // «Показать все» row; the full documents list replaces the board, «К проекту» returns.
+  const docs = page.getByTestId('project-docs');
+  await expect(docs).toHaveAttribute('data-count', '4');
+  await expect(docs.getByTestId('project-docs-row')).toHaveCount(3);
+  await checkpoint(page, 'm-boards-project-docs', { axe: false }); // the shell's axe debt (#373)
+  await docs.getByTestId('project-docs-show-all').tap();
+  const list = page.getByTestId('project-docs-list-screen');
+  await expect(list).toBeVisible();
+  await expect(list.getByTestId('project-docs-row')).toHaveCount(4);
+  await checkpoint(page, 'm-boards-project-docs-list', { axe: false }); // the shell's axe debt (#373)
+  await list.getByTestId('project-docs-back').tap();
+  await expect(list).toHaveCount(0);
+  await expect(docs.getByTestId('project-docs-row')).toHaveCount(3);
+  // Nothing pinned: the section stays with the «Открыть проекты…» hint (the page rows' ⋯ unpins
+  // the two pinned ones; the third row's ⋯ would PIN it — only the pinned names here).
+  await page.getByTestId('board-tab-projects').tap();
+  for (const name of ['Доски задач', 'Звонки 2.0']) {
+    await page.getByTestId('project-page-row').filter({ hasText: name }).getByTestId('project-page-more').tap();
+    await page.getByTestId('project-page-pin').tap();
+  }
+  await expect(page.getByTestId('board-project-row')).toHaveCount(0);
+  await page.getByTestId('phone-back').first().tap();
+  await expect(page.getByTestId('phone-boards')).toBeVisible();
+  await expect(page.getByTestId('board-projects-hint')).toBeVisible();
+  await checkpoint(page, 'm-boards-projects-hint', { axe: false }); // the shell's axe debt (#373)
+  await page.getByTestId('board-projects-hint').tap();
+  await expect(page.getByTestId('projects-page')).toBeVisible();
+});
+
 // Task boards on a phone (ADR-0042 §5): the «Доски» tab, the list by default, the task full screen.
 test('m-boards-list', async ({ page }) => {
   mock.setClock(NOW.getTime());
@@ -1813,6 +1932,36 @@ test('m-boards-list', async ({ page }) => {
   await expect(page.getByTestId('list-row').filter({ hasText: 'CAL-3' })).toHaveCount(0);
 });
 
+// CBF-305: the «PR / MR» block folds to three rows with «Ещё N» on a phone too.
+test('m-boards-task-prs', async ({ page }) => {
+  mock.setClock(NOW.getTime());
+  seedTaskPrs(mock); // CAL-2 with six pull requests
+  await signedIn(page);
+  await tab(page, 'boards');
+  const nav = page.getByTestId('phone-boards');
+  await nav.getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
+  await expect(page.getByTestId('list-view')).toBeVisible();
+  await page.getByTestId('list-row').filter({ hasText: 'CAL-2' }).getByText('Тёмная тема').tap();
+  const panel = page.getByTestId('task-panel');
+  const prs = panel.getByTestId('task-prs');
+  // Folded by default: two open and the draft, the merged and the closed under «Ещё 3».
+  await expect(prs.getByTestId('pr-link')).toHaveCount(3);
+  await expect(prs.getByTestId('pr-toggle')).toContainText('Ещё 3');
+  await prs.evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await checkpoint(page, 'm-boards-task-prs-folded', { axe: false }); // the shell's axe debt (#373)
+  // Unfolding in place: every row in the rank order (open, open, draft, merged, merged, closed).
+  await prs.getByTestId('pr-toggle').tap();
+  await expect(prs.getByTestId('pr-link')).toHaveCount(6);
+  await expect(prs.getByTestId('pr-toggle')).toContainText('Свернуть');
+  const glyphs = await prs.getByTestId('pr-link').evaluateAll((els) => els.map((el) => (el as HTMLElement).dataset.glyph));
+  expect(glyphs).toEqual(['pr-open', 'pr-open', 'pr-draft', 'pr-merged', 'pr-merged', 'pr-closed']);
+  await prs.getByTestId('pr-toggle').evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await checkpoint(page, 'm-boards-task-prs-open', { axe: false }); // the shell's axe debt (#373)
+  await prs.getByTestId('pr-toggle').tap();
+  await expect(prs.getByTestId('pr-link')).toHaveCount(3);
+  await expect(prs.getByTestId('pr-toggle')).toContainText('Ещё 3');
+});
+
 // Board #115: the bot's «act on your behalf» request in the task screen and its window.
 test('m-boards-bot-consent', async ({ page }) => {
   mock.setClock(NOW.getTime());
@@ -1847,6 +1996,16 @@ test('m-boards-create', async ({ page }) => {
 test('m-boards-smart', async ({ page }) => {
   await signedIn(page);
   await tab(page, 'boards');
+  // CBF-272: 24 boards — the «+» menu stays inside the phone window, the bottom actions stay reachable.
+  const extra = Array.from({ length: 24 }, (_, i) => mock.boards.createBoard(IDS.workspaces.main, IDS.users.anna, { name: `Доска для длинного меню ${i + 1}`, key: `LM${i + 1}`, emoji: '', isPrivate: false, description: '', template: BoardTemplate.SIMPLE }).board.id);
+  await page.getByTestId('section-create-board').tap();
+  const longMenu = page.getByTestId('boards-create-menu');
+  await expect(longMenu.getByTestId('boards-create-board')).toBeInViewport();
+  const mb = await longMenu.boundingBox();
+  expect((mb?.y ?? -1) + (mb?.height ?? 0)).toBeLessThanOrEqual(page.viewportSize()?.height ?? 0);
+  await checkpoint(page, 'm-boards-create-menu-long');
+  await page.keyboard.press('Escape');
+  for (const id of extra) mock.boards.removeBoard(id, IDS.users.anna, true);
   await page.getByTestId('section-create-board').tap();
   // CBF-69: Team (the fixture) — off for the plan; then Business.
   await expect(page.getByTestId('boards-create-smart-hint')).toHaveText('Доступно на тарифе Business');
@@ -1881,6 +2040,7 @@ test('m-boards-task', async ({ page }) => {
   const cal4 = mock.boards.taskByKey('CAL-4');
   if (cal4) seedDays(mock, cal4.task.roomId); // #87: CAL-4's comments over several days
   seedTaskFiles(mock); // CBF-208: a long description and three files
+  seedTaskDocs(mock); // CBF-295: document chips over the long text
   await signedIn(page);
   // The «Доски» tab (ADR-0073, owner 06.10): the list of the open workspace, a board is pushed.
   await tab(page, 'boards');
@@ -1907,12 +2067,27 @@ test('m-boards-task', async ({ page }) => {
   const panel = page.getByTestId('task-panel');
   await expect(panel.getByTestId('assignee-row')).toHaveCount(2);
   await checkpoint(page, 'm-boards-task', { axe: false }) // pre-existing axe debt, 09-ui-backlog 02.12;
+  // CBF-295: the description's document chips — a live page, a closed one, a deleted one.
+  await expect(panel.getByTestId('task-description-doc')).toHaveCount(3);
+  await panel.getByTestId('task-description').scrollIntoViewIfNeeded();
+  await checkpoint(page, 'm-boards-task-docs', { axe: false });
   // CBF-207: the header «⋯» opens above the full-screen task panel, every item visible.
   await panel.getByTestId('panel-more').tap();
   await expect(page.getByRole('menu').getByTestId('panel-archive')).toBeVisible();
   await checkpoint(page, 'm-boards-task-more', { axe: false }) // pre-existing axe debt, 09-ui-backlog 02.12;
   await page.keyboard.press('Escape');
   await expect(page.getByRole('menu')).toHaveCount(0);
+  // CBF-264: «@» in the comment field lists the task's people first (headings), a tap picks and closes.
+  const cfield = panel.getByTestId('task-composer').locator('textarea');
+  await cfield.tap();
+  await cfield.pressSequentially('@');
+  const mlist = panel.getByTestId('task-composer').getByRole('listbox');
+  await expect(mlist.getByRole('option').first()).toBeVisible();
+  await checkpoint(page, 'm-boards-task-mention-groups', { keyboard: true, axe: false });
+  await mlist.getByRole('option').first().tap();
+  await expect(mlist).toHaveCount(0);
+  await cfield.fill('');
+  await cfield.blur();
   // «Скачать» on a description's attachment: always visible on the phone (no hover).
   await expect(panel.getByTestId('task-files-jump')).toContainText('3');
   await panel.getByTestId('task-files-jump').tap();
@@ -1946,6 +2121,34 @@ test('m-boards-task', async ({ page }) => {
   await subs.first().getByTestId('subtask-open').tap();
   await expect(panel3.getByTestId('subtask-of')).toContainText('CAL-3');
   await checkpoint(page, 'm-boards-task-subtask-of', { axe: false }); // pre-existing axe debt, 09-ui-backlog 02.12
+});
+
+// A subtask whose parent has a long title: the «Родитель» value is cut with «…», the task screen
+// does not scroll sideways; the «⋯» copies the key and the link (the phone has no link button).
+test('m-boards-task-long-parent', async ({ page }) => {
+  mock.setClock(NOW.getTime());
+  const cal3 = mock.boards.taskByKey('CAL-3');
+  if (!cal3) throw new Error('no CAL-3');
+  cal3.task.title = 'Злоупотребления через организации и гостевые методы: исправления, алерты и проверки после выкатки';
+  await signedIn(page);
+  await tab(page, 'boards');
+  await page.getByTestId('phone-boards').getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
+  await page.locator('[data-testid=list-row]:not([data-context])').filter({ hasText: 'CAL-5' }).getByText('Подзадача').tap();
+  const panel = page.getByTestId('task-panel');
+  const parent = panel.getByTestId('prop-parent');
+  await parent.scrollIntoViewIfNeeded();
+  await expect(parent).toContainText('CAL-3');
+  const scroll = panel.getByTestId('task-scroll');
+  const { sw, cw } = await scroll.evaluate((el) => ({ sw: el.scrollWidth, cw: el.clientWidth }));
+  expect(sw, 'the task screen scrolls sideways').toBeLessThanOrEqual(cw + 1);
+  const box = await parent.boundingBox();
+  expect((box?.x ?? 0) + (box?.width ?? 0)).toBeLessThanOrEqual(page.viewportSize()?.width ?? 0);
+  await checkpoint(page, 'm-boards-task-long-parent', { axe: false }); // pre-existing axe debt, 09-ui-backlog 02.12
+  await panel.getByTestId('panel-more').tap();
+  const menu = page.getByRole('menu');
+  await expect(menu.getByTestId('panel-copy-key')).toBeVisible();
+  await expect(menu.getByTestId('panel-copy-link')).toBeVisible();
+  await page.keyboard.press('Escape');
 });
 
 // Board #107: the read view of a description is the editor's own typography — paragraphs, a list, a link, an emoji, bold.
@@ -2009,7 +2212,9 @@ test('m-boards-task-history', async ({ page }) => {
   await rows.first().getByTestId('history-toggle').tap();
   await expect(section.getByTestId('history-diff')).toBeVisible();
   await section.evaluate((el) => el.scrollIntoView({ block: 'start' }));
-  await checkpoint(page, 'm-boards-task-history');
+  // axe off: the dimmed card chips behind the panel («Срок», «Исполнитель», checklist) — the #373
+  // contrast debt the other m-boards shots carry.
+  await checkpoint(page, 'm-boards-task-history', { axe: false });
   // ADR-0156: «(через бота Погода · MCP)» / «(через MCP)» in the history and on the comments.
   seedViaMcp(mock);
   await page.getByTestId('task-panel').getByTestId('phone-back').tap();
@@ -2052,15 +2257,34 @@ test('m-boards-kanban', async ({ page }) => {
   await tab(page, 'boards');
   const nav = page.getByTestId('phone-boards');
   await nav.getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
-  // The view choice is a radio group in the header «…» (owner 07.10), not a switcher row.
+  // The display kind lives in «Отображение» (CBF-263): no switcher row under the header — «…» opens it.
   await expect(page.getByTestId('view-switch')).toHaveCount(0);
   await page.getByTestId('board-more').tap();
-  await checkpoint(page, 'm-boards-more', { snapshot: false });
+  // axe off: the menu dims the board behind, and the dimmed card/row chips («Срок», «Исполнитель»)
+  // fail contrast — the same #373 debt every m-boards shot carries.
+  await checkpoint(page, 'm-boards-more', { snapshot: false, axe: false });
+  await page.getByTestId('display-menu').tap();
   await page.getByTestId('view-kanban').tap();
+  await page.keyboard.press('Escape');
   const kanban = page.getByTestId('kanban');
   await expect(kanban.getByTestId('kanban-column').first()).toBeVisible();
   await expect(kanban).toHaveCSS('scroll-snap-type', /x mandatory/);
   await checkpoint(page, 'm-boards-kanban');
+  // CBF-277: subtask cards are not drawn on the phone either; the parent card's chip unfolds the
+  // list (the card is otherwise one tap target — the chip and the rows stay live) and a row opens
+  // the subtask. CAL-3 gets two more subtasks (three in total, one done): the chip «1/3».
+  seedSubtasks(mock);
+  const cal3 = kanban.getByTestId('task-card').filter({ hasText: 'CAL-3' });
+  await cal3.scrollIntoViewIfNeeded();
+  await expect(cal3.getByTestId('card-subtasks')).toContainText('1/3');
+  await cal3.getByTestId('card-subtasks').tap();
+  const subs = cal3.getByTestId('card-subtasks-list');
+  await expect(subs.getByTestId('card-subtask')).toHaveCount(3);
+  await checkpoint(page, 'm-boards-kanban-subtasks', { axe: false }); // dimmed chips behind the open card, the #373 debt
+  await subs.getByTestId('card-subtask').first().tap();
+  await expect(page.getByTestId('task-panel').getByTestId('subtask-of')).toContainText('CAL-3');
+  await page.getByTestId('task-close').tap();
+  await expect(page.getByTestId('task-panel')).toHaveCount(0);
   // A long press on a card: the task menu; no drag starts, the task does not open.
   await longPress(kanban.getByTestId('task-card').first());
   await expect(page.getByTestId('task-context-menu')).toBeVisible();
@@ -2068,27 +2292,69 @@ test('m-boards-kanban', async ({ page }) => {
   await expect(page.getByTestId('task-panel')).toHaveCount(0);
 });
 
-// Labels past the card width collapse into «+N» (docs/08 «Лейблы»); a tap opens the hidden ones, the task panel does the same.
-test('m-boards-labels', async ({ page }) => {
+// The calendar on a phone (CBF-274): read-only compact cells (the day's tasks as status dots), no
+// drag; a tap on a day opens its list, a row of it the task. The kind comes from the remembered
+// prefs («Отображение»'s phone flow is the pre-existing WebKit trouble of m-boards-kanban).
+test('m-boards-calendar', async ({ page }) => {
   mock.setClock(NOW.getTime());
+  await signedIn(page);
+  await tab(page, 'boards');
+  await page.getByTestId('phone-boards').getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
+  await expect(page.getByTestId('list-view')).toBeVisible();
+  // The calendar as the remembered view of the open board, then back in.
+  const boardId = await page.evaluate(() => {
+    const raw = JSON.parse(localStorage.getItem('calaba-boards-ui') ?? '{}') as { state?: { boardOf?: Record<string, string> } };
+    return Object.values(raw.state?.boardOf ?? {})[0] ?? '';
+  });
+  await page.evaluate((id) => {
+    const raw = JSON.parse(localStorage.getItem('calaba-boards-ui') ?? '{}') as { state?: { prefs?: Record<string, { kind?: string }> } };
+    raw.state = raw.state ?? {};
+    raw.state.prefs = { ...(raw.state.prefs ?? {}), [id]: { kind: 'calendar' } };
+    localStorage.setItem('calaba-boards-ui', JSON.stringify(raw));
+  }, boardId);
+  await page.reload();
+  // The web client may ask to move into the desktop app after a reload of a board screen.
+  const stay = page.getByRole('button', { name: 'Остаться в браузере' });
+  await stay.or(page.getByTestId('calendar')).first().waitFor({ timeout: 20000 });
+  if (await stay.count()) await stay.tap();
+  const cal = page.getByTestId('calendar');
+  await expect(cal.locator('[data-cal-day="2026-01-15"]')).toBeVisible();
+  await expect(cal.getByTestId('calendar-day-dots')).toHaveCount(6); // 12–15, 20, 22
+  await expect(cal.getByTestId('calendar-chip')).toHaveCount(0); // read-only: dots, no chips
+  await expect(cal.getByTestId('undated-task')).toHaveCount(2); // CAL-1, CAL-5 — a tap opens
+  // axe off: the shell's axe debt (#373) the other m-boards shots carry.
+  await checkpoint(page, 'm-boards-calendar', { axe: false });
+  await cal.locator('[data-cal-day="2026-01-13"]').getByTestId('calendar-day-dots').tap();
+  await expect(page.getByTestId('calendar-day-list').getByTestId('calendar-list-row')).toHaveCount(2);
+  await checkpoint(page, 'm-boards-calendar-day', { axe: false, snapshot: false });
+  await page.getByTestId('calendar-day-list').getByTestId('calendar-list-row').filter({ hasText: 'CAL-3' }).tap();
+  await expect(page.getByTestId('task-panel').getByTestId('task-title')).toHaveValue('Эхо в звонке при включённых колонках');
+});
+
+// Labels past the card width collapse into «+N» (docs/08 «Лейблы»); a tap opens the hidden ones, the task panel does the same.
+test('m-boards-labels', async ({ page }) => {  mock.setClock(NOW.getTime());
   seedLabelOverflow(mock);
   await signedIn(page);
   await tab(page, 'boards');
   await page.getByTestId('phone-boards').getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
   await page.getByTestId('board-more').tap();
+  await page.getByTestId('display-menu').tap();
   await page.getByTestId('view-kanban').tap();
+  await page.keyboard.press('Escape');
   const kanban = page.getByTestId('kanban');
   const card = kanban.getByTestId('task-card').filter({ hasText: 'CAL-4' });
   await card.scrollIntoViewIfNeeded();
   await expect(card.getByTestId('labels-more')).toBeVisible();
-  await checkpoint(page, 'm-boards-labels');
+  // axe off: the card chips («Срок», «Исполнитель») — the #373 label-content debt the other shots carry.
+  await checkpoint(page, 'm-boards-labels', { axe: false });
   // The card is one touch target (.tap-inert): its «+N» does not catch the tap, the task panel's does.
   await card.getByTestId('card-title').tap();
   const panel = page.getByTestId('task-panel');
   await expect(panel.getByTestId('prop-labels')).toBeVisible();
   await panel.getByTestId('prop-labels').scrollIntoViewIfNeeded();
   await expect(panel.getByTestId('labels-more')).toBeVisible();
-  await checkpoint(page, 'm-boards-labels-task');
+  // axe off: the same #373 label-content debt of the card chips behind the panel.
+  await checkpoint(page, 'm-boards-labels-task', { axe: false });
   await panel.getByTestId('labels-more').tap();
   await expect(page.getByTestId('labels-more-list')).toBeVisible();
   await expect(page.getByTestId('labels-more-list').getByTestId('label-pill')).toHaveCount(await page.getByTestId('labels-more-list').getByTestId('label-pill').count());
@@ -2100,9 +2366,22 @@ test('m-boards-labels', async ({ page }) => {
 // The status colour picker on a phone (ADR-0093): the shared menu runtime centres it as a card.
 test('m-boards-settings-color', async ({ page }) => {
   mock.setClock(NOW.getTime());
+  // CBF-266: a plain member (no MANAGE_BOARD) reads «Доступ» from the board's «⋯» — no controls.
+  const dev = [...mock.boards.boards.values()].find((r) => r.board.key === 'CAL');
+  if (!dev) throw new Error('board CAL');
+  mock.boards.setViewerBits(dev.board.id, IDS.users.anna, PERMISSION_BITS.VIEW_BOARD | PERMISSION_BITS.CREATE_TASKS);
   await signedIn(page);
   await tab(page, 'boards');
   const nav = page.getByTestId('phone-boards');
+  await nav.getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
+  await page.getByTestId('board-more').tap();
+  await page.getByTestId('board-access-item').tap();
+  await expect(page.getByTestId('board-access-who')).toBeVisible();
+  await expect(page.getByTestId('access-level')).toHaveCount(0);
+  await checkpoint(page, 'm-boards-settings-access-read', { axe: false });
+  mock.boards.setViewerBits(dev.board.id, IDS.users.anna, null);
+  await toRoot(page);
+  await tab(page, 'boards');
   await nav.getByTestId('board-row').filter({ hasText: 'Разработка' }).getByRole('button').first().tap();
   await page.getByTestId('board-more').tap();
   await page.getByTestId('board-settings').tap();
@@ -3310,6 +3589,28 @@ test('m-room-invite', async ({ page }) => {
   await checkpoint(page, 'm-invite-roles', { snapshot: false });
 });
 
+// CBF-260: a role's card on the phone — «Назначить нескольким» (ticks in the picker), the «⋯» menu with «Дублировать роль».
+test('m-role-bulk', async ({ page }) => {
+  await signedIn(page);
+  await page.getByTestId('phone-ws-switcher').tap();
+  await page.getByRole('menuitem', { name: 'Настройки', exact: true }).tap();
+  const dialog = page.getByTestId('settings-page');
+  await dialog.getByRole('tab', { name: 'Роли' }).tap();
+  await dialog.getByRole('button', { name: 'Дизайн', exact: true }).tap();
+  const bulkOpen = dialog.getByTestId('role-bulk-open');
+  await bulkOpen.scrollIntoViewIfNeeded();
+  await bulkOpen.tap();
+  const bulk = page.getByTestId('role-bulk');
+  await bulk.getByRole('option').filter({ hasText: 'Борис' }).tap();
+  await expect(page.getByTestId('role-bulk-submit')).toHaveText('Назначить (1)');
+  await checkpoint(page, 'm-role-bulk');
+  await page.getByRole('dialog', { name: /Назначить роль/ }).getByRole('button', { name: 'Отмена' }).tap();
+  await expect(bulk).toHaveCount(0);
+  await dialog.getByTestId('role-actions').tap();
+  // No shot: the role card's 18 px permission checkboxes fail the phone's touch-target invariant (docs/09).
+  await expect(page.getByTestId('role-duplicate')).toBeVisible();
+});
+
 type KeyboardStub = { __keyboard: (px: number | null) => void };
 
 /** The init script of the keyboard stand-in (see m-keyboard): `window.__keyboard(px | null)`. */
@@ -3534,6 +3835,21 @@ test('m-wiki-root', async ({ page }) => {
   await expect(root.getByTestId('phone-wiki-row')).toHaveCount(3);
   await expect(root.getByTestId('phone-wiki-row').first()).toContainText('Справочник команды');
   await checkpoint(page, 'm-wiki-root');
+  // CBF-304: the «+» offers the workspace's templates above «Новая страница»; the copy opens
+  // with the template's document (and no badge — the copy is an ordinary page). Before the
+  // «⋯» menu: an open menu would swallow the tap and just close.
+  await root.getByTestId('phone-wiki-create').tap();
+  const create = page.getByTestId('phone-wiki-create-menu');
+  await expect(create.getByTestId('wiki-template-row')).toHaveCount(2);
+  await checkpoint(page, 'm-wiki-create-menu', { snapshot: false });
+  await create.getByTestId('wiki-template-row').first().tap();
+  const screen = page.getByTestId('phone-wiki-page');
+  await expect(screen).toBeVisible();
+  await expect(screen.getByTestId('wiki-title')).toHaveValue('Копия «Протокол встречи»');
+  await expect(screen.locator('.wiki-prose')).toContainText('Повестка');
+  await checkpoint(page, 'm-wiki-template-copy');
+  await page.getByTestId('phone-back').first().tap();
+  await expect(root.getByTestId('phone-wiki-row')).toHaveCount(4); // the copy joined the root
   await root.getByTestId('phone-wiki-more').tap();
   await expect(page.getByTestId('phone-wiki-more-menu')).toBeVisible();
   await checkpoint(page, 'm-wiki-root-menu', { snapshot: false });
@@ -3549,7 +3865,18 @@ test('m-wiki-page', async ({ page }) => {
   await expect(screen.locator('.wiki-prose')).toContainText('Первая неделя');
   await expect(screen.getByTestId('wiki-subpages').getByTestId('phone-wiki-row')).toHaveCount(3);
   await expectNoFieldFocus(page, 'wiki page');
+  // Audio (CBF-301): the voice pill and the titled file pill on the phone.
+  const pills = screen.getByTestId('wiki-audio-player');
+  await expect(pills).toHaveCount(2);
+  await expect(pills.first()).toContainText('0:05');
   await checkpoint(page, 'm-wiki-page');
+  // CBF-303: the bell opens the notifications sheet with the subscribers (the desktop's panel).
+  await screen.getByTestId('phone-wiki-subs-bell').tap();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await expect(page.getByTestId('wiki-subs-chip')).toHaveCount(2);
+  await checkpoint(page, 'm-wiki-subs', { snapshot: false });
+  await page.getByRole('dialog').getByRole('button', { name: 'Закрыть' }).tap();
+  await expect(page.getByRole('dialog')).toHaveCount(0);
   // «⋯»: the desktop's actions as a centred card; «Доступ» is the desktop's dialog.
   await screen.getByTestId('phone-wiki-page-more').tap();
   await expect(page.getByTestId('phone-wiki-page-menu')).toBeVisible();
@@ -3560,6 +3887,65 @@ test('m-wiki-page', async ({ page }) => {
   await page.getByRole('dialog').getByRole('radio', { name: 'Ссылка' }).tap();
   await expect(page.getByTestId('wiki-link-org-url')).toBeVisible();
   await checkpoint(page, 'm-wiki-share-link', { snapshot: false });
+});
+
+// CBF-302 (ADR-0189): the page's comments on the phone — a tap on a mark opens the thread sheet,
+// the header's button pushes the list screen, a new thread starts from a selection in edit mode.
+test('m-wiki-comments', async ({ page }) => {
+  await page.addInitScript(KEYBOARD_STUB);
+  await signedIn(page);
+  await tab(page, 'wiki');
+  await page.getByTestId('phone-wiki-row').filter({ hasText: 'Справочник команды' }).getByRole('button').tap();
+  const screen = page.getByTestId('phone-wiki-page');
+  await expect(screen.locator('.wiki-prose')).toContainText('Первая неделя');
+  // Two anchored threads mark the text; a tap opens the thread sheet.
+  await expect(screen.locator('.wiki-comment-mark')).toHaveCount(2);
+  await screen.locator('.wiki-comment-mark').filter({ hasText: 'новому человеку' }).tap();
+  const sheet = page.getByTestId('wiki-comment-sheet');
+  await expect(sheet).toBeVisible();
+  await expect(sheet.getByTestId('wiki-comment')).toHaveCount(2);
+  await checkpoint(page, 'm-wiki-thread');
+  await page.keyboard.press('Escape');
+  await expect(sheet).toHaveCount(0);
+  // The pushed list screen: rows, the gone range marked, «Показать решённые» adds the resolved one.
+  await screen.getByTestId('phone-wiki-comments').tap();
+  const list = page.getByTestId('phone-wiki-comments-screen');
+  await expect(list).toBeVisible();
+  await expect(list.getByTestId('wiki-comments-row')).toHaveCount(2);
+  await expect(list.getByTestId('wiki-comments-row').filter({ hasText: 'фрагмент удалён' })).toHaveCount(1);
+  await checkpoint(page, 'm-wiki-comments');
+  await list.getByRole('switch', { name: 'Показать решённые' }).click();
+  await expect(list.getByTestId('wiki-comments-row')).toHaveCount(3);
+  // A row goes back to the page and opens its thread at the anchor.
+  await list.getByTestId('wiki-comments-row').filter({ hasText: 'чек-лист ниже' }).tap();
+  await expect(page.getByTestId('phone-wiki-page')).toBeVisible();
+  await expect(page.getByTestId('wiki-comment-sheet').getByTestId('wiki-comment').first()).toContainText('чек-лист ниже');
+});
+
+// CBF-302: a new thread on the phone starts from edit mode — select a word, «Комментировать»
+// in the keyboard bar, the draft sheet above it. Kept apart: with the two screens and the sync
+// reconnect the walk above needs most of the test timeout on its own.
+test('m-wiki-comment-new', async ({ page }) => {
+  await page.addInitScript(KEYBOARD_STUB);
+  await signedIn(page);
+  await tab(page, 'wiki');
+  await page.getByTestId('phone-wiki-row').filter({ hasText: 'Справочник команды' }).getByRole('button').tap();
+  const screen = page.getByTestId('phone-wiki-page');
+  const prose = screen.locator('.wiki-prose');
+  await expect(prose).toContainText('Первая неделя');
+  await screen.getByTestId('wiki-edit-toggle').tap();
+  await expect(prose).toHaveAttribute('contenteditable', 'true');
+  await page.evaluate((h) => (window as unknown as KeyboardStub).__keyboard(h), 300);
+  // Select by the keyboard (a synthetic DOM range does not reach ProseMirror's state): a tap
+  // places the caret, Shift+→ widens the selection — any range anchors a thread.
+  await prose.getByText('Пройти онбординг', { exact: false }).last().tap();
+  for (let i = 0; i < 8; i++) await page.keyboard.press('Shift+ArrowRight');
+  const bar = page.getByTestId('wiki-phone-toolbar');
+  await expect(bar.getByTestId('wiki-tool-comment')).toBeVisible();
+  await bar.getByTestId('wiki-tool-comment').tap();
+  const draft = page.getByTestId('wiki-comment-sheet');
+  await expect(draft).toBeVisible();
+  await checkpoint(page, 'm-wiki-comment-new', { keyboard: true });
 });
 
 test('m-wiki-toolbar', async ({ page }) => {

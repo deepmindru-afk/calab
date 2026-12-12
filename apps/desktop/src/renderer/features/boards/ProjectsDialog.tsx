@@ -1,19 +1,18 @@
-import { BoardProjectStatus, TaskField, TaskOp, WorkspaceRole, type BoardProject } from '@calaba/protocol';
-import { Pencil, Plus } from 'lucide-react';
+import { BoardProjectStatus, WorkspaceRole, type BoardProject } from '@calaba/protocol';
+import { Pencil, Pin, PinOff, Plus } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { useShallow } from 'zustand/react/shallow';
 import { confirmAction } from '../../components/Confirm';
-import { Button, Field, IconButton, Input, Modal, Select, Spinner, TextArea, cx } from '../../components/ui';
+import { Button, Field, IconButton, Input, Modal, Select, Spinner, TextArea, Tip, cx } from '../../components/ui';
 import { t } from '../../i18n';
 import { PROJECT_STATUSES, datesValid, projectClosed, projectProgress, projectStatusLabel, withDetails } from '../../lib/boards/projects';
-import { createProject, deleteProject, listProjects, updateProject } from '../../services/boards';
+import { createProject, deleteProject, listProjects, openProjectScreen, setProjectFavorite, updateProject, useProjectPinned } from '../../services/boards';
 import { useBoards } from '../../stores/boards';
-import { useBoardsUi } from '../../stores/boardsUi';
 import { memberName, useWorkspaces } from '../../stores/workspaces';
 import { nameOf } from '../people/members';
 import { DateMenu, MemberAvatar, useToday } from './menus';
 import { mayEditBoardItems } from './model';
-import { ProjectIcon } from './ProjectIcon';
+import { ProjectStatusButton } from './ProjectScreen';
 import { useBoardScoped } from './useTaskPerms';
 import { formatDue } from './visuals';
 
@@ -22,11 +21,11 @@ const NAME_MAX = 80;
 const DESCRIPTION_MAX = 10_000;
 
 /**
- * «Проекты» of a board (ADR-0175 §9): the list with status, lead, dates and progress; a row
- * filters the board by its project. With EDIT_TASKS — create, edit and delete (the editor
- * replaces the list in the same sheet, like «Формы»). Rows come from Board.projects (kept
- * current by BOARD_UPDATE); description and progress from GET …/projects, refetched whenever
- * the board's list changes.
+ * «Проекты» of a board (ADR-0175 §9): the list with status, lead, dates and progress; a row opens
+ * the project's screen (ADR-0184 §B) over the board. With EDIT_TASKS — create, edit, delete (the
+ * editor replaces the list in the same sheet, like «Формы») and pin to the column's «Проекты»
+ * group. Rows come from Board.projects (kept current by BOARD_UPDATE); description and progress
+ * from GET …/projects, refetched whenever the board's list changes.
  */
 export function ProjectsDialog({ boardId, workspaceId, onClose }: { boardId: string; workspaceId: string; onClose: () => void }): ReactNode {
   const live = useBoards(useShallow((s) => s.boards[boardId]?.projects ?? NO_PROJECTS));
@@ -48,10 +47,10 @@ export function ProjectsDialog({ boardId, workspaceId, onClose }: { boardId: str
   const rows = useMemo(() => withDetails(live, details), [live, details]);
   const open = useCallback(
     (id: string) => {
-      useBoardsUi.getState().setPrefs(boardId, { viewId: '', filter: { conds: [{ field: TaskField.PROJECT, op: TaskOp.IS, values: [id] }], any: false } });
+      openProjectScreen(workspaceId, boardId, id);
       onClose();
     },
-    [boardId, onClose],
+    [boardId, workspaceId, onClose],
   );
   const edit = useCallback((p: BoardProject) => setEditing(p), []);
   if (editing)
@@ -70,7 +69,8 @@ export function ProjectsDialog({ boardId, workspaceId, onClose }: { boardId: str
       title={t('projects.title')}
       medium
       footer={
-        canEdit ? (
+        // The empty state carries its own «Новый проект» — no twin in the footer while there are no rows.
+        canEdit && rows.length > 0 ? (
           <Button onClick={() => setEditing('new')} data-testid="project-new">
             <Plus className="size-4" aria-hidden />
             {t('projects.new')}
@@ -81,12 +81,18 @@ export function ProjectsDialog({ boardId, workspaceId, onClose }: { boardId: str
       <div className="flex flex-col gap-1" data-testid="projects-dialog">
         {!rows.length && !loaded ? <Spinner className="mx-auto my-6" /> : null}
         {!rows.length && loaded ? (
-          <p className="py-6 text-center text-body text-muted" data-testid="projects-empty">
-            {t(canEdit ? 'projects.emptyEditor' : 'projects.empty')}
-          </p>
+          <div className="flex flex-col items-center gap-3 py-6" data-testid="projects-empty">
+            <p className="text-center text-body text-muted">{t(canEdit ? 'projects.emptyEditor' : 'projects.empty')}</p>
+            {canEdit ? (
+              <Button onClick={() => setEditing('new')} data-testid="projects-empty-new">
+                <Plus className="size-4" aria-hidden />
+                {t('projects.new')}
+              </Button>
+            ) : null}
+          </div>
         ) : null}
         {rows.map((p) => (
-          <ProjectRow key={p.id} project={p} workspaceId={workspaceId} canEdit={canEdit} onOpen={open} onEdit={edit} />
+          <ProjectRow key={p.id} project={p} boardId={boardId} workspaceId={workspaceId} canEdit={canEdit} onOpen={open} onEdit={edit} />
         ))}
       </div>
     </Modal>
@@ -95,12 +101,14 @@ export function ProjectsDialog({ boardId, workspaceId, onClose }: { boardId: str
 
 const ProjectRow = memo(function ProjectRow({
   project: p,
+  boardId,
   workspaceId,
   canEdit,
   onOpen,
   onEdit,
 }: {
   project: BoardProject;
+  boardId: string;
   workspaceId: string;
   canEdit: boolean;
   onOpen: (id: string) => void;
@@ -109,17 +117,21 @@ const ProjectRow = memo(function ProjectRow({
   const today = useToday();
   const prog = projectProgress(p.progress);
   const closed = projectClosed(p.status);
+  const pinned = useProjectPinned(p.id);
   const overdue = !closed && !!p.targetOn && p.targetOn < today;
   const dates = p.startOn || p.targetOn ? `${p.startOn ? formatDue(p.startOn, today) : '…'} → ${p.targetOn ? formatDue(p.targetOn, today) : '…'}` : '';
   return (
     <div className="group flex items-start gap-1 rounded-[var(--radius-row)] hover:bg-hover" data-testid="project-row">
+      {/* Round 5: the same status glyph+menu as everywhere; the row opens the project by the name. */}
+      <span className="mt-2 pl-1">
+        <ProjectStatusButton boardId={boardId} project={p} canEdit={canEdit} size={14} testId="dialog-project-status" />
+      </span>
       <button type="button" onClick={() => onOpen(p.id)} className="flex min-w-0 flex-1 flex-col gap-1 px-2 py-2 text-left" title={t('projects.openHint')}>
         <span className="flex min-w-0 items-center gap-2">
-          <ProjectIcon status={p.status} />
           <span className={cx('min-w-0 truncate text-body font-medium', closed && 'text-muted')}>{p.name}</span>
           <span className="shrink-0 text-caption text-muted">{t(projectStatusLabel(p.status))}</span>
         </span>
-        <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 pl-[22px] text-caption text-muted">
+        <span className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-caption text-muted">
           {p.leadId ? (
             <span className="inline-flex min-w-0 items-center gap-1.5">
               <MemberAvatar workspaceId={workspaceId} userId={p.leadId} size={16} />
@@ -146,6 +158,17 @@ const ProjectRow = memo(function ProjectRow({
           ) : null}
         </span>
       </button>
+      <Tip label={pinned ? t('projects.unpin') : t('projects.pin')}>
+        <IconButton
+          label={pinned ? t('projects.unpinNamed', { name: p.name }) : t('projects.pinNamed', { name: p.name })}
+          aria-pressed={pinned}
+          className={cx('mr-0.5 mt-1.5 shrink-0', pinned && 'text-warn')}
+          onClick={() => void setProjectFavorite(boardId, p.id, !pinned)}
+          data-testid="project-pin"
+        >
+          {pinned ? <PinOff className="size-3.5" aria-hidden /> : <Pin className="size-3.5" aria-hidden />}
+        </IconButton>
+      </Tip>
       {canEdit ? (
         <IconButton label={t('projects.edit')} className="mr-1 mt-1.5 shrink-0" onClick={() => onEdit(p)} data-testid="project-edit">
           <Pencil className="size-3.5" aria-hidden />
@@ -155,8 +178,9 @@ const ProjectRow = memo(function ProjectRow({
   );
 });
 
-/** Create or edit one project; «Удалить» with a confirmation. Back to the list on save / cancel. */
-function ProjectEditor({ boardId, workspaceId, existing, onDone }: { boardId: string; workspaceId: string; existing: BoardProject | undefined; onDone: () => void }): ReactNode {
+/** Create or edit one project; «Удалить» with a confirmation. Back to the list on save / cancel;
+ * `onDone` receives the freshly created project (create only) — the caller may open its screen. */
+export function ProjectEditor({ boardId, workspaceId, existing, onDone }: { boardId: string; workspaceId: string; existing: BoardProject | undefined; onDone: (created?: BoardProject) => void }): ReactNode {
   const [name, setName] = useState(existing?.name ?? '');
   const [description, setDescription] = useState(existing?.description ?? '');
   const [status, setStatus] = useState<BoardProjectStatus>(existing?.status || BoardProjectStatus.BACKLOG);
@@ -180,19 +204,23 @@ function ProjectEditor({ boardId, workspaceId, existing, onDone }: { boardId: st
     if (!valid || busy) return;
     setBusy(true);
     const n = name.trim();
-    const ok = existing
-      ? await updateProject(boardId, existing.id, {
-          ...(n !== existing.name ? { name: n } : {}),
-          // The board's copy has no description: send it only when the GET's text is known and changed.
-          ...(description !== existing.description ? { description } : {}),
-          ...(status !== existing.status ? { status } : {}),
-          ...(leadId !== existing.leadId ? { leadId } : {}),
-          ...(startOn !== existing.startOn ? { startOn } : {}),
-          ...(targetOn !== existing.targetOn ? { targetOn } : {}),
-        })
-      : await createProject(boardId, { name: n, description, status, leadId, startOn, targetOn });
+    if (existing) {
+      const ok = await updateProject(boardId, existing.id, {
+        ...(n !== existing.name ? { name: n } : {}),
+        // The board's copy has no description: send it only when the GET's text is known and changed.
+        ...(description !== existing.description ? { description } : {}),
+        ...(status !== existing.status ? { status } : {}),
+        ...(leadId !== existing.leadId ? { leadId } : {}),
+        ...(startOn !== existing.startOn ? { startOn } : {}),
+        ...(targetOn !== existing.targetOn ? { targetOn } : {}),
+      });
+      setBusy(false);
+      if (ok) onDone();
+      return;
+    }
+    const board = await createProject(boardId, { name: n, description, status, leadId, startOn, targetOn });
     setBusy(false);
-    if (ok) onDone();
+    if (board) onDone([...board.projects].find((x) => x.name === n));
   };
   const remove = async (): Promise<void> => {
     if (!existing) return;
@@ -203,7 +231,7 @@ function ProjectEditor({ boardId, workspaceId, existing, onDone }: { boardId: st
   return (
     <Modal
       open
-      onClose={onDone}
+      onClose={() => onDone()}
       medium
       title={existing ? t('projects.editTitle') : t('projects.newTitle')}
       footer={
@@ -213,7 +241,7 @@ function ProjectEditor({ boardId, workspaceId, existing, onDone }: { boardId: st
               {t('common.delete')}
             </Button>
           ) : null}
-          <Button variant="secondary" onClick={onDone}>
+          <Button variant="secondary" onClick={() => onDone()}>
             {t('common.cancel')}
           </Button>
           <Button disabled={!valid} busy={busy} onClick={() => void save()} data-testid="project-save">

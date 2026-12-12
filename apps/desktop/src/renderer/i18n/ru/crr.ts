@@ -86,6 +86,8 @@ export const ruCrr = {
   'crr.room.meetingNotPaired': 'Нужна интеграция GPTunneL в настройках пространства',
   'crr.mark.continuous': 'Комната записывается',
   'crr.mark.meeting': 'Встречи записываются автоматически',
+  'crr.mark.noSlot': 'Без записи: нет свободных слотов',
+  'crr.mark.autoFailed': 'Автозапись не удалась',
   'crr.notice.join': 'Комната записывается',
   'crr.notice.on': 'Комната теперь записывается',
   'crr.notice.off': 'Постоянная запись комнаты выключена',

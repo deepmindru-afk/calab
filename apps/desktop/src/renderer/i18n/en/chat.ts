@@ -37,6 +37,7 @@ export const enChat: DictShape<typeof ruChat> = {
   'contact.sharedMine': 'You shared your contact with {bot}: {fields}',
   'contact.sharedOther': '{name} shared their contact with {bot}: {fields}',
   'contact.preview': 'Contact sent to bot',
+  'rec.autoSkipped': 'Recording did not start: all slots are busy',
   // feed
   'chat.today': 'Today',
   'chat.yesterday': 'Yesterday',
@@ -126,12 +127,16 @@ export const enChat: DictShape<typeof ruChat> = {
   'chat.notifyFailed': 'Couldn’t save notification settings',
   // mentions
   'chat.mentionUnknown': 'unknown',
+  'chat.mentionRoleGone': 'deleted role',
+  'chat.mentionRole': 'Role',
   'chat.mentionEveryone': 'Notify everyone in the room',
   'chat.mentionHere': 'Notify everyone online',
   'chat.mentionGuest': 'Guest',
   'chat.mentionOutsider': "No access — we'll open this card",
   'chat.mentionOutsiderHint': 'Cannot see this board: the mention opens this card to them',
   'chat.mentionList': 'Mention',
+  'chat.mentionParticipants': 'Task participants',
+  'chat.mentionOthers': 'Everyone else',
   // mentions inbox (title bar)
   'chat.inboxLoadMore': 'Show more',
   'chat.inboxUnread': 'Unread',

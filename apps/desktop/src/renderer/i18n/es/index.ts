@@ -32,6 +32,7 @@ import { esCanvas } from './canvas';
 import { esCanvasBoard } from './canvasBoard';
 import { esCanvasPhone } from './canvasPhone';
 import { esCanvasComments } from './canvasComments';
+import { esWikiComments } from './wikiComments';
 import { esCanvasShare } from './canvasShare';
 import { esBoards } from './boards';
 import { esBoards2 } from './boards2';
@@ -120,6 +121,8 @@ export const es: Dict = {
   ...esCanvasBoard,
   ...esCanvasPhone,
   ...esCanvasComments,
+
+  ...esWikiComments,
   ...esCanvasShare,
   ...esBoards,
   ...esBoards2,
@@ -853,6 +856,9 @@ export const es: Dict = {
   'main.webAppOpenLink': 'Abrir enlace en el navegador',
   'main.webAppCopyLink': 'Copiar dirección del enlace',
   'main.webAppOpenPage': 'Abrir página en el navegador',
+  'main.menuCopyImage': 'Copiar imagen',
+  'main.menuCopyAddress': 'Copiar dirección de correo',
+  'main.menuWriteTo': 'Nuevo correo',
   'main.checkoutTitle': 'Pago',
   'main.checkoutCancel': 'Cancelar',
 };

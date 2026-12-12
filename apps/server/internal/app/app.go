@@ -38,6 +38,7 @@ import (
 	"github.com/calaba/calaba/server/internal/directory"
 	"github.com/calaba/calaba/server/internal/disk"
 	"github.com/calaba/calaba/server/internal/dms"
+	"github.com/calaba/calaba/server/internal/embed"
 	"github.com/calaba/calaba/server/internal/events"
 	"github.com/calaba/calaba/server/internal/files"
 	"github.com/calaba/calaba/server/internal/gateway"
@@ -60,6 +61,7 @@ import (
 	"github.com/calaba/calaba/server/internal/perm"
 	"github.com/calaba/calaba/server/internal/plans"
 	"github.com/calaba/calaba/server/internal/push"
+	"github.com/calaba/calaba/server/internal/qdrant"
 	"github.com/calaba/calaba/server/internal/recording"
 	"github.com/calaba/calaba/server/internal/redisx"
 	"github.com/calaba/calaba/server/internal/reports"
@@ -209,6 +211,7 @@ func (a *App) Run(ctx context.Context) {
 	go a.Disk.RunTrashSweep(ctx, disk.SweepInterval)
 	go a.Office.RunSweep(ctx, office.SweepInterval)
 	go a.Wiki.RunTrashSweep(ctx, wiki.SweepInterval)
+	go a.Wiki.RunNotifySweep(ctx, wiki.NotifySweepInterval) // CBF-303: the wiki change-notice window
 	go a.Canvas.RunTrashSweep(ctx, canvas.SweepInterval)
 	go a.Files.RunStorageMetrics(ctx, time.Minute)
 	go a.Guests.RunCleanup(ctx, time.Hour)
@@ -292,7 +295,7 @@ func New(d Deps) *App {
 	// behind Room.recording_mode and the workspace key.
 	crrOn, crrWorkspaces := d.Config.CRR()
 	crrPolicy := crr.NewPolicy(crr.NewGate(crrOn, crrWorkspaces), planSvc)
-	crr.Configure(crrPolicy)
+	meetingSpeech, _ := d.Config.CRRMeetingSpeechMode() // validated by config.Validate
 	// Mode A's pipeline (ADR-0181 stage 3b): recorder agents and leases, phrase intake,
 	// recognition, conversations, summaries, retention.
 	convSvc := conversations.New(conversations.Config{
@@ -300,7 +303,21 @@ func New(d Deps) *App {
 		ASR: d.Config.CRRASROn(), ASRURL: d.Config.CRRASRURL, ASRModel: d.Config.CRRASRModel, ASRKey: d.Config.CRRASRAPIKey,
 		ASRConcurrency: d.Config.CRRASRConcurrency, ASRMaxLag: d.Config.CRRASRMaxLag,
 		SummaryModel: d.Config.CRRSummaryModel, Zone: boards.DueZone(d.Config.TasksDueTZ),
+		MeetingSpeech:    meetingSpeech != config.MeetingSpeechOff,
+		EmbedConcurrency: d.Config.CRREmbedConcurrency,
+		RAGWorkspaces:    d.Config.CRRRAGWorkspaces(),
 	}, d.DB, d.Redis, d.Blob, crrPolicy, voice.Store{C: d.Redis})
+	// The vector index of the archive (ADR-0186 step 3): Qdrant (deletions go on with it alone)
+	// and the embeddings API (search by meaning needs both).
+	var vecIndex *conversations.Index
+	if d.Config.CRRQdrantURL != "" {
+		var e *embed.Client
+		if d.Config.CRREmbedURL != "" {
+			e = embed.New(d.Config.CRREmbedURL, d.Config.CRREmbedModel, d.Config.CRREmbedAPIKey, time.Minute)
+		}
+		vecIndex = conversations.NewIndex(e, qdrant.New(d.Config.CRRQdrantURL, d.Config.CRRQdrantAPIKey, 30*time.Second), d.Config.CRRQdrantCollection)
+		convSvc.SetVectors(vecIndex)
+	}
 	base := d.Events
 	if base == nil {
 		base = events.Redis{C: d.Redis}
@@ -323,6 +340,7 @@ func New(d Deps) *App {
 			IdentityTransientGrace: d.Config.IdentityTransientGrace,
 		}, d.DB, d.Redis, lk, base)
 		rtcSvc.Plans = planSvc
+		rtcSvc.CRR = crrPolicy
 		rtcSvc.OnVoiceChange = convSvc.VoiceChanged // who heard what (ADR-0181 §6.4)
 		key, secret := d.Config.LiveKitAPIKey, d.Config.LiveKitAPISecret
 		convSvc.Token = func(room, agent string) (string, error) {
@@ -339,6 +357,7 @@ func New(d Deps) *App {
 	}
 	botSvc := bots.New(d.DB, d.Redis, nil, planSvc, []byte(d.Config.JWTSecret), whOpts)
 	botSvc.PublicURL = d.Config.PublicAppURL
+	botSvc.CRR = crrPolicy
 	pub = bots.Publisher{Publisher: pub, S: botSvc}
 	pub = conversations.Publisher{Publisher: pub, S: convSvc} // a recording setting changed: lease now
 	convSvc.Events = pub                                      // ROOM_CONVERSATION (ADR-0181 §11)
@@ -376,7 +395,7 @@ func New(d Deps) *App {
 	botPerSec, botMsgsPerMin := d.Config.BotLimits()
 	authSvc.BotLimiter = redisx.NewRateLimiter(d.Redis, "rl:bot:req:", botPerSec, float64(botPerSec*60))
 	authSvc.OnEmailVerified = func(ctx context.Context, u sqlc.User) []uuid.UUID {
-		return workspaces.AcceptEmailInvites(ctx, d.DB, planSvc, pub, u)
+		return workspaces.AcceptEmailInvites(ctx, d.DB, planSvc, crrPolicy, pub, u)
 	}
 	if rtcSvc != nil {
 		rtcSvc.Revoked = authSvc.IsRevoked
@@ -403,6 +422,8 @@ func New(d Deps) *App {
 	recSvc := recording.New(recCfg, d.DB, d.Redis, egress, gptunnel.New(d.Config.GPTunnelAPIURL), pub)
 	recSvc.KeepAudio = time.Duration(d.Config.RecordingKeepDays) * 24 * time.Hour
 	recSvc.SetSpeakerNames(d.Config.SpeakerNames())
+	recSvc.SetMeetingSpeech(meetingSpeech) // the recorder's speech times (ADR-0181 addendum 2026-12-08)
+	recSvc.CRR = crrPolicy
 	recSvc.PlanInactive = func(ctx context.Context, ws uuid.UUID) bool {
 		l, err := planSvc.Lapsed(ctx, ws)
 		return err == nil && l
@@ -431,6 +452,7 @@ func New(d Deps) *App {
 		ShutdownSpread:     5 * time.Second,
 		AllowedOrigins:     d.Config.AllowedOrigins(),
 		Plans:              planSvc,
+		CRR:                crrPolicy,
 		PlanContact:        d.Config.PlanContact(),
 		BillingSelfServe:   d.Config.Billing.Enabled && d.Config.Billing.SelfServe,
 		MaxFileMB:          uint32(d.Config.MaxFileSizeMB), //nolint:gosec // config validates 1..MaxFileSizeCapMB
@@ -498,8 +520,8 @@ func New(d Deps) *App {
 		Mail: mailSvc, PublicURL: d.Config.PublicAppURL,
 		Lookup: redisx.NewRateLimiter(d.Redis, "rl:invite-lookup:", 20, 20), // 20 per minute
 		Send:   redisx.NewRateLimiter(d.Redis, "rl:invite-send:", 20, 0.5),  // 20 at once, 30 per hour
-	}).WithFiles(filesSvc).WithVoice(voice.Store{C: d.Redis}.Rooms).WithEmailGate(authSvc.EmailGate()).WithAuth(authSvc).Routes(mux, private)
-	roomHandlers := rooms.NewHandlers(d.DB, pub).WithPlans(planSvc)
+	}).WithFiles(filesSvc).WithVoice(voice.Store{C: d.Redis}.Rooms).WithEmailGate(authSvc.EmailGate()).WithAuth(authSvc).WithCRR(crrPolicy).Routes(mux, private)
+	roomHandlers := rooms.NewHandlers(d.DB, pub).WithPlans(planSvc).WithCRR(crrPolicy)
 	roomHandlers.PublicURL = d.Config.PublicAppURL
 	roomHandlers.Temp = rooms.TempLimits{
 		MaxTTL:       time.Duration(d.Config.TempRoomMaxTTLDays) * 24 * time.Hour,
@@ -507,6 +529,7 @@ func New(d Deps) *App {
 	}
 	roomHandlers.EmailGate = authSvc.EmailGate()
 	roomHandlers.System = messages.NewSystem(d.DB, pub) // the room picture's system message (ADR-0092)
+	roomHandlers.Conversations = convSvc                // a deleted room's recorded conversations (ADR-0181 §12.1)
 	roomHandlers.Routes(mux, private)
 	roomHandlers.CategoryRoutes(mux, private)
 	msgHandlers := messages.NewHandlers(d.DB, pub, msgLimiter)
@@ -532,6 +555,15 @@ func New(d Deps) *App {
 	boardSvc.Routes(mux, private)
 	searchSvc := search.New(d.DB)
 	searchSvc.Limit = redisx.NewRateLimiter(d.Redis, "rl:search:", 30, 60) // unified search (ADR-0062): 30 at once, one per second
+	// POST /api/conversations/search (ADR-0186 step 1): CRR_RAG, CRR_WORKSPACES.
+	searchSvc.RAG = convSvc.RAGOn
+	searchSvc.SetVectors(vecIndex)  // step 3: by meaning too (CRR_QDRANT_URL and CRR_EMBED_URL)
+	crrPolicy.SetRAG(convSvc.RAGOn) // WorkspaceSnapshot.rag_available
+	// POST /api/conversations/ask (ADR-0186 step 2): per person CRR_ASK_PER_MINUTE (as many at
+	// once), per workspace CRR_ASK_DAILY a day; the model is set with the AI integration below.
+	askPerMinute, askDaily := d.Config.CRRAskLimits()
+	searchSvc.AskLimit = redisx.NewRateLimiter(d.Redis, "rl:crr-ask:", askPerMinute, float64(askPerMinute))
+	searchSvc.AskDaily = redisx.NewRateLimiter(d.Redis, "rl:crr-ask-ws:", askDaily, float64(askDaily)/(24*60))
 	searchSvc.Routes(mux, private)
 	dmHandlers := dms.NewHandlers(d.DB, pub, redisx.NewRateLimiter(d.Redis, "rl:dm-create:", 10, 0.5)) // 10 at once, 30 per hour
 	dmHandlers.EmailGate = authSvc.EmailGate()
@@ -575,6 +607,7 @@ func New(d Deps) *App {
 	wikiSvc.PublicURL = d.Config.PublicAppURL
 	wikiSvc.LinkReadLimit = redisx.NewRateLimiter(d.Redis, "rl:wiki-link:", 60, 60)     // public page + state: 60 per minute per IP
 	wikiSvc.LinkFileLimit = redisx.NewRateLimiter(d.Redis, "rl:wiki-link-f:", 120, 120) // public pictures: 120 per minute per IP
+	wikiSvc.CommentLimit = redisx.NewRateLimiter(d.Redis, "rl:wiki-comment:", 20, 20)   // CBF-302: 20 at once, 20 per minute
 	allowed := d.Config.AllowedOrigins()
 	wikiSvc.EnableSync(d.Redis, authSvc, func(origin string, cookie bool) bool { return gateway.OriginAllowed(origin, cookie, allowed) }, wiki.SyncConfig{})
 	wikiSvc.Routes(mux, private)
@@ -594,6 +627,7 @@ func New(d Deps) *App {
 	guestSvc := guests.NewService(d.DB, authSvc, pub, d.Blob,
 		redisx.NewRateLimiter(d.Redis, "rl:guest:", 5, 5.0/60), d.Config.AllowedOrigins()) // 5 guests/h per IP
 	guestSvc.Plans = planSvc
+	guestSvc.CRR = crrPolicy
 	guestSvc.Present = hub.Present // the guest-membership sweep skips connected users (ADR-0098)
 	guestSvc.Routes(mux, private)
 	admin := plans.NewAdmin(d.DB, planSvc, pub, redisx.NewRateLimiter(d.Redis, "rl:admin:", 60, 60)) // 60 per minute
@@ -718,16 +752,19 @@ func New(d Deps) *App {
 	aiSvc := ai.New(d.DB, d.Redis, []byte(d.Config.JWTSecret), d.Config.GPTunnelAIURL, unfurlPolicy(d))
 	aiSvc.Plans = planSvc // CBF-69: AI features are Business only
 	aiSvc.Routes(mux, private)
-	// Conversation summaries (ADR-0181 §5.4) through the workspace's AI integration; without a
-	// ready one (or AI in the plan) a conversation keeps its transcript only.
+	// Conversation summaries (ADR-0181 §5.4) only through GPTunneL (the owner's decision
+	// 07.12.2026): a workspace whose AI integration is another provider, not ready, or without
+	// AI in the plan keeps the transcript only — a transcript never goes to another provider.
 	convSvc.Summarize = func(ctx context.Context, ws uuid.UUID, system, transcript string) (string, string, error) {
-		out, model, err := aiSvc.CompleteWith(ctx, ws, "crr_summary", d.Config.CRRSummaryModel,
+		out, model, err := aiSvc.CompleteGPTunnel(ctx, ws, "crr_summary", d.Config.CRRSummaryModel,
 			[]ai.Message{{Role: "system", Content: system}, {Role: "user", Content: transcript}})
-		if errors.Is(err, ai.ErrNotReady) || errors.Is(err, ai.ErrPlanRequired) {
+		if errors.Is(err, ai.ErrNotReady) || errors.Is(err, ai.ErrPlanRequired) || errors.Is(err, ai.ErrNotGPTunnel) {
 			return "", "", conversations.ErrNoAI
 		}
 		return out, model, err
 	}
+	// Answers over the archive (ADR-0186 §5): the same rule as summaries — GPTunneL only.
+	searchSvc.Ask = crrAsker{ai: aiSvc, model: d.Config.CRRAskModelName()}
 	convSvc.Reserve, convSvc.NoRoom = filesSvc.ReserveWorkspace, files.IsQuotaError
 	convSvc.Routes(mux)
 	convSvc.ArchiveRoutes(mux, private) // reading the archive (ADR-0181 stage 3c)

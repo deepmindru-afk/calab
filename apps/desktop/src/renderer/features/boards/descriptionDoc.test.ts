@@ -45,6 +45,7 @@ const STABLE: Array<[string, string]> = [
   ['three typed empty lines', 'a\n\n\n\n\nb'],
   ['empty lines around a list and a heading', '# Цель\n\n\nТекст\n\n\n- a\n- b\n\n\nКонец'],
   ['link in list', '- [макет](https://figma.com/file/x)\n- https://example.com'],
+  ['document chip', `Смотрите [/wiki/${UID}](/wiki/${UID}) перед стартом.`],
 ];
 
 /** Shapes the editor normalizes on the first save (same look in the task view, then stable). */
@@ -53,6 +54,10 @@ const NORMALIZED: Array<[string, string, string]> = [
   ['underscore emphasis', '__жирный__ и _курсив_', '**жирный** и *курсив*'],
   ['ordered with parens', '1) раз\n2) два', '1. раз\n2. два'],
   ['link to itself', '[https://x.io/a](https://x.io/a)', 'https://x.io/a'],
+  // A page link written by hand or by a bot (any origin) becomes the chip's own wire shape: the
+  // bare path, the label the address (never a title — the chip resolves it live, and a page the
+  // reader may not see must not leak its name into the raw text).
+  ['wiki page link', `[Отчёт](https://app.calab.io/wiki/${UID})`, `[/wiki/${UID}](/wiki/${UID})`],
 ];
 
 describe('task description ↔ editor doc', () => {
@@ -67,7 +72,8 @@ describe('task description ↔ editor doc', () => {
 
   it.each([...STABLE.map(([n, md]) => [n, md]), ...NORMALIZED.map(([n, md]) => [n, md])])('keeps what the task view shows: %s', (_name, md) => {
     // «1)» → «1.» is the one visible change; `[url](url)` drew a link inside a link — now one link, same text.
-    if (_name === 'ordered with parens' || _name === 'link to itself') return;
+    // A page link becomes the document chip (its own view, not the markdown renderer's link).
+    if (_name === 'ordered with parens' || _name === 'link to itself' || _name === 'wiki page link') return;
     expect(view(pass(md))).toEqual(view(md));
   });
 
@@ -84,12 +90,17 @@ describe('task description ↔ editor doc', () => {
     expect(pass(md)).toBe('| A | B |\n| --- | --- |\n| 1 |  |');
   });
 
-  it('reads pictures as image blocks and mentions with labels; wiki addresses stay links', () => {
+  it('reads pictures as image blocks, mentions with labels, wiki addresses as page links', () => {
     const doc = descriptionToDoc(`@${UID} [стр](https://app.calab.io/wiki/${UID})\n![a.png](calaba-file:${FILE})`, () => 'Анна');
     expect(doc.content?.[0]?.content?.[0]).toEqual({ type: 'mention', attrs: { id: UID, label: 'Анна' } });
-    expect(doc.content?.[0]?.content?.some((n) => n.type === 'wikiPageLink')).toBe(false);
+    expect(doc.content?.[0]?.content?.some((n) => n.type === 'wikiPageLink' && n.attrs?.['pageId'] === UID)).toBe(true);
     expect(doc.content?.[1]).toEqual({ type: 'image', attrs: { fileId: FILE, alt: 'a.png' } });
     expect(docImageIds(doc)).toEqual([FILE]);
+  });
+
+  it('writes a page link with the bare address as its label (no title on the wire)', () => {
+    const doc = descriptionToDoc(`Текст [/wiki/${UID}](/wiki/${UID}) и [чужой](https://other.example/wiki/${UID})`);
+    expect(docToDescription(doc)).toBe(`Текст [/wiki/${UID}](/wiki/${UID}) и [/wiki/${UID}](/wiki/${UID})`);
   });
 
   it('writes what the editor makes: picture names without brackets, links, marks after an address', () => {
@@ -121,5 +132,74 @@ describe('task description ↔ editor doc', () => {
   it('an empty doc is an empty description', () => {
     expect(docToDescription({ type: 'doc', content: [{ type: 'paragraph' }] })).toBe('');
     expect(pass('')).toBe('');
+  });
+});
+
+/** A description the way bots and agents write it over REST (CBF-300): every block kind at once. */
+const BOT = [
+  'Интро с **жирным**, _курсивом_ и инлайн `кодом`: https://example.com/very/long/path.',
+  '## Заголовок',
+  '### Подзаголовок',
+  '- пункт с **жирным**',
+  '- пункт с `код`',
+  '  - вложенный',
+  '1. первый',
+  '2. второй',
+  '- [ ] открытая',
+  '- [x] закрытая',
+  '| Колонка А | Колонка Б |',
+  '| --- | --- |',
+  '| ячейка | **жирная** |',
+  'Таблица без пустой строки перед ней:',
+  '| X | Y |',
+  '| --- | --- |',
+  '| 1 | 2 |',
+  '```',
+  'код-блок',
+  '```',
+  '> Цитата',
+  '> вторая строка',
+  'Финал со snake_case_словом и file_name.txt.',
+].join('\n');
+
+describe('bot-written descriptions (CBF-300)', () => {
+  it('parses every block of the bot sample', () => {
+    const d = descriptionToDoc(BOT);
+    expect(d.content?.map((n) => n.type)).toEqual([
+      'paragraph', 'heading', 'heading', 'bulletList', 'orderedList', 'taskList', 'table',
+      'paragraph', 'table', 'codeBlock', 'blockquote', 'paragraph',
+    ]);
+  });
+
+  it('survives the editor: the first save normalizes the lite style, the second changes nothing', () => {
+    const once = pass(BOT);
+    expect(pass(once)).toBe(once);
+    // The blocks are the same after the roundtrip (only lite styling normalized: `*`, blank lines).
+    expect(descriptionToDoc(once).content?.map((n) => n.type)).toEqual(descriptionToDoc(BOT).content?.map((n) => n.type));
+    // The table kept its header and cells; `_` inside words stayed literal.
+    expect(once).toContain('| Колонка А | Колонка Б |');
+    expect(once).toContain('snake_case_словом и file_name.txt.');
+  });
+
+  it.each([
+    ['colons left', '| А | Б |\n|:-|:-|\n| 1 | 2 |'],
+    ['colons both', '| А | Б |\n|:-:|:-:|\n| 1 | 2 |'],
+    ['single dash', '| А | Б |\n| - | - |\n| 1 | 2 |'],
+    ['no blank line before', 'Текст:\n| А | Б |\n| --- | --- |\n| 1 | 2 |'],
+  ])('reads a GFM table (%s)', (_name, md) => {
+    const d = descriptionToDoc(md);
+    expect(d.content?.at(-1)?.type).toBe('table');
+    expect(pass(md)).toContain('| --- | --- |');
+  });
+
+  it('reads a setext `=` heading as H1 and keeps it through a save', () => {
+    const d = descriptionToDoc('Текст выше.\nЗаголовок\n=====\nТекст ниже.');
+    expect(d.content?.[1]).toEqual({ type: 'heading', attrs: { level: 1 }, content: [{ type: 'text', text: 'Заголовок' }] });
+    expect(pass('Заголовок\n=====\nтекст')).toBe('# Заголовок\nтекст');
+  });
+
+  it('reads a table indented inside a list item', () => {
+    const d = descriptionToDoc('- пункт\n  | А | Б |\n  | - | - |\n  | 1 | 2 |');
+    expect(d.content?.[0]?.content?.[0]?.content?.[1]?.type).toBe('table');
   });
 });

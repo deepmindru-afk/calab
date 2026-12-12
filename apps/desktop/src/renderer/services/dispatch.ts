@@ -28,7 +28,7 @@ import { myUserId, useSession } from '../stores/session';
 import { activeRoomId, followVoiceChat, useUi } from '../stores/ui';
 import { streamCoversChat, useVoice } from '../stores/voice';
 import { useStreamFullscreen } from '../features/voice/fullscreen';
-import { rolesOf, useWorkspaces } from '../stores/workspaces';
+import { isGuest, rolesOf, useWorkspaces } from '../stores/workspaces';
 import { resyncLoadedRooms, resyncPins, retryFailedLoads } from './chat';
 import { resyncGateway } from './gateway';
 import { queryClient } from '../lib/queryClient';
@@ -43,6 +43,7 @@ import { applyShelf, applyShelves, dropShelf } from './notes';
 import { useNotes } from '../stores/notes';
 import { loadMentions } from './mentions';
 import { mentionsMe, onIncomingMessage } from './notify';
+import { mentionRolesOfMe } from '../lib/mentions';
 import { achievementForMe } from '../lib/achievements';
 import { invalidateCatalog, invalidateMemberAchievements } from '../lib/achievementCatalog';
 import { applyUserSettings } from './profile';
@@ -84,13 +85,15 @@ import { applyReadyAdmissions, onAdmissionEvent } from '../features/guests/servi
 import { applyBoardEvent, applySnapshotBoards, applyTasksRead, dropWorkspaceBoards, onBoardsReady, restoreTaskRooms } from './boards';
 import { onDiskItemRemove, onDiskItemUpsert, onWorkspaceStorage } from './disk';
 import { useDisk } from '../stores/disk';
-import { onWikiPageRemove, onWikiPageUpsert } from './wiki';
+import { onWikiPageNotice, onWikiPageRemove, onWikiSubscribersUpdate, onWikiPageUpsert } from './wiki';
 import { onCanvasItemRemove, onCanvasItemUpsert, resyncCanvasTree } from './canvas';
+import { forgetWikiComments, onWikiPageCommentNotice, onWikiPageCommentsUpdate, resyncWikiComments } from './wikiComments';
 import { onCanvasCommentDelete, onCanvasCommentMention, onCanvasCommentUpsert, resyncCanvasComments } from './canvasComments';
 import { restoreSectionOnBoot } from '../features/shell/sectionNav';
 import { armNavHistory } from './navHistory';
 import { useCanvas } from '../stores/canvas';
 import { useWiki } from '../stores/wiki';
+import { useWikiTemplates } from '../stores/wikiTemplates';
 import { applyAutomationEvent } from './automations';
 import { isTaskRoom } from '../stores/rooms';
 import { onRoomArchived } from '../lib/api/client';
@@ -225,6 +228,8 @@ export function applyDispatch(ev: DispatchEvent): void {
       useEventComments.getState().reset();
       // Canvas comments missed while away (ADR-0127 wave 4): the held canvases read theirs again.
       resyncCanvasComments();
+      // Wiki comments missed while away (CBF-302): the held pages read theirs again.
+      resyncWikiComments();
       // The canvas tree and the open canvas' bits likewise (docs/09, 2026-10-21 (б)).
       resyncCanvasTree();
       // Read receipts (docs/09 #92): workspace rooms here, DMs with their summaries (applyDm).
@@ -372,6 +377,7 @@ export function applyDispatch(ev: DispatchEvent): void {
     case 'boardFavoriteUpdate': // CBF-242: my star, from another device
     case 'boardHiddenUpdate': // ADR-0180: a board I hid, from another device
     case 'boardPlacementUpdate': // ADR-0180: where I put boards, from another device
+    case 'boardProjectDocumentsUpdate': // CBF-293: a project's documents changed (the whole list)
       applyBoardEvent(e);
       return;
     // Board automations and Git links (ADR-0060, events 92–94).
@@ -417,6 +423,21 @@ export function applyDispatch(ev: DispatchEvent): void {
       return;
     case 'wikiPageRemove':
       onWikiPageRemove(e.value);
+      forgetWikiComments(e.value.pageId);
+      return;
+    // Wiki comments (CBF-302): only for pages whose comments are held; the notice to me.
+    case 'wikiPageCommentsUpdate':
+      onWikiPageCommentsUpdate(e.value);
+      return;
+    case 'wikiPageCommentNotice':
+      onWikiPageCommentNotice(e.value);
+      return;
+    // CBF-303: the subscribers of an open page changed; my wiki notice (live).
+    case 'wikiPageSubscribersUpdate':
+      onWikiSubscribersUpdate(e.value);
+      return;
+    case 'wikiPageNotice':
+      onWikiPageNotice(e.value);
       return;
     // Canvas (ADR-0126 §6): the tree's structure follows; the content only through /sync.
     case 'canvasItemUpsert':
@@ -453,6 +474,7 @@ export function applyDispatch(ev: DispatchEvent): void {
       dropWorkspaceBoards(id);
       useDisk.getState().dropWorkspace(id);
       useWiki.getState().dropWorkspace(id);
+      useWikiTemplates.getState().dropWorkspace(id);
       useCanvas.getState().dropWorkspace(id);
       if (useVoice.getState().workspaceId === id) void voice.leave();
       if (useVoice.getState().parked?.workspaceId === id) voice.leaveParked(); // ADR-0133
@@ -550,11 +572,13 @@ export function applyDispatch(ev: DispatchEvent): void {
       return;
     // The inbox ✕ on any of my devices (CBF-155, ADR-0163).
     // Tasks read on any of my devices (ADR-0176): «Прочитать всё», MCP inbox read=.
+    // Wiki notices read with them (CBF-303).
     case 'inboxRead':
       applyTasksRead(e.value.taskIds);
+      useInbox.getState().readWiki(e.value.all ? 'all' : e.value.wikiPageIds);
       return;
     case 'inboxDismiss':
-      useInbox.getState().dismiss([...e.value.messageIds, ...e.value.noticeIds]);
+      useInbox.getState().dismiss([...e.value.messageIds, ...e.value.noticeIds, ...e.value.wikiNoticeIds]);
       // The ✕ of a «Недавние» row: the task's notices are gone for good (CBF-179).
       for (const id of e.value.taskIds) {
         useInbox.getState().removeTask(id);
@@ -852,8 +876,10 @@ function previewUnknown(roomId: string): boolean {
 /** An edit can add or remove a mention of me: keep the inbox in step (badges stay as they are). */
 function onMessageEdited(m: Message, workspaceId: string): void {
   if (!workspaceId) return; // a DM: never in the mentions inbox
-  const author = rolesOf(useWorkspaces.getState().byId[workspaceId], m.authorId);
-  useInbox.getState().update(m, mentionsMe(m, myUserId(), mayMentionAll(author, m.authorId, useRooms.getState().byId[m.roomId])));
+  const ws = useWorkspaces.getState().byId[workspaceId];
+  const room = useRooms.getState().byId[m.roomId];
+  const authorAll = mayMentionAll(rolesOf(ws, m.authorId), m.authorId, room);
+  useInbox.getState().update(m, mentionsMe(m, myUserId(), authorAll, mentionRolesOfMe(rolesOf(ws, myUserId()), authorAll, room, isGuest(ws?.members[m.authorId]))));
 }
 
 /** Snapshot data beyond rooms/members: categories. */

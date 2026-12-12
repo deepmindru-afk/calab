@@ -58,17 +58,26 @@ func (a *args) add(v any) string {
 	return "$" + strconv.Itoa(len(a.vals))
 }
 
-// noArchive: guests, bots and a bot on behalf of its owner read nothing of the archive
-// (ADR-0181 §6.4, §12.6).
-func noArchive(ctx context.Context, acc perm.RoomAccess) bool {
-	id := auth.MustFromContext(ctx)
-	return acc.Role == perm.RoleGuest || acc.Member.Bot || id.IsBot || auth.ViaBot(ctx) != nil
+// open reports whether the caller reads the archive of workspace ws at all (Granted): a bot as
+// itself reads nothing; an agent of a person without the `conversations` grant is refused
+// outright (ErrNotGranted), so that it learns why rather than reading an empty archive.
+func (s *Service) open(ctx context.Context, ws uuid.UUID) (bool, error) {
+	ok, err := Granted(ctx, s.db.Q, ws)
+	if err != nil {
+		return false, err
+	}
+	if !ok && !auth.MustFromContext(ctx).IsBot {
+		return false, ErrNotGranted
+	}
+	return ok, nil
 }
 
 // roomViewer is the caller as a reader of one room's archive; manage = they may delete there.
-func roomViewer(ctx context.Context, roomID uuid.UUID, acc perm.RoomAccess) (Viewer, bool) {
-	shut := noArchive(ctx, acc)
-	manage := !shut && rooms.MayManageRecordings(acc)
+// open: Granted. Guests and bots read nothing (ADR-0181 §6.4, §12.6); an agent with the grant
+// reads what the person reads but never manages (no times-only rows, no deletion).
+func roomViewer(ctx context.Context, roomID uuid.UUID, acc perm.RoomAccess, open bool) (Viewer, bool) {
+	shut := !open || acc.Role == perm.RoleGuest || acc.Member.Bot
+	manage := !shut && !Agent(ctx) && rooms.MayManageRecordings(acc)
 	v := Viewer{}
 	if !shut {
 		v.User = auth.MustFromContext(ctx).UserID
@@ -99,7 +108,11 @@ func (s *Service) conversationRoom(r *http.Request) (sqlc.CrrConversation, Viewe
 		}
 		return c, Viewer{}, false, err
 	}
-	v, manage := roomViewer(r.Context(), c.RoomID, acc)
+	open, err := s.open(r.Context(), c.WorkspaceID)
+	if err != nil {
+		return c, Viewer{}, false, err
+	}
+	v, manage := roomViewer(r.Context(), c.RoomID, acc, open)
 	return c, v, manage, nil
 }
 
@@ -147,15 +160,18 @@ func (b *Bound) PeopleSQL(c, people string) string {
 		c + ".id AND fp.author_user_id = ANY(" + people + "::uuid[]) AND " + b.Remark("fp") + "))"
 }
 
-// convColumns are the columns of a conversation row as listed: the access and what it may show.
-func convColumns(b *Bound) string {
+// Columns are the columns of a conversation row as listed (ScanRow): the access and what it may show
+// (the FROM joins b.HeardSpan("c")).
+func Columns(b *Bound) string {
 	return "c.id, c.workspace_id, c.room_id, c.started_at, c.ended_at, c.speech_ms, c.status, c.has_external, c.summary, c.audio_deleted_at IS NOT NULL, c.participant_ids, " +
+		"hspan.started, hspan.ended, hspan.speech_ms, " +
 		b.Access("c") + ", " +
 		"(SELECT count(*) FROM crr_phrases rp WHERE rp.conversation_id = c.id AND " + b.Remark("rp") + "), " +
 		"ARRAY(SELECT DISTINCT rp.author_user_id FROM crr_phrases rp WHERE rp.conversation_id = c.id AND rp.author_user_id IS NOT NULL AND " + b.Remark("rp") + ")"
 }
 
-type convRow struct {
+// Row is a conversation as read with Columns, shown by Proto.
+type Row struct {
 	id, ws, room uuid.UUID
 	started      time.Time
 	ended        *time.Time
@@ -165,14 +181,18 @@ type convRow struct {
 	summary      *string
 	audioGone    bool
 	people       []uuid.UUID
-	access       int32
-	remarks      int64
-	authors      []uuid.UUID
+	// heard*: the span of the remarks a partial reader heard (HeardSpan); nil = not one.
+	heardStart, heardEnd *time.Time
+	heardSpeech          *int64
+	access               int32
+	remarks              int64
+	authors              []uuid.UUID
 }
 
-func scanConv(r pgx.CollectableRow) (convRow, error) {
-	var x convRow
-	err := r.Scan(&x.id, &x.ws, &x.room, &x.started, &x.ended, &x.speech, &x.status, &x.external, &x.summary, &x.audioGone, &x.people, &x.access, &x.remarks, &x.authors)
+// ScanRow scans a row of Columns.
+func ScanRow(r pgx.CollectableRow) (Row, error) {
+	var x Row
+	err := r.Scan(&x.id, &x.ws, &x.room, &x.started, &x.ended, &x.speech, &x.status, &x.external, &x.summary, &x.audioGone, &x.people, &x.heardStart, &x.heardEnd, &x.heardSpeech, &x.access, &x.remarks, &x.authors)
 	return x, err
 }
 
@@ -189,9 +209,21 @@ func StatusOf(s string) v1.ConversationStatus {
 	return v1.ConversationStatus_CONVERSATION_STATUS_PROCESSING
 }
 
-// proto shows a conversation row as its access allows (me: the reader, among a partial
+// ID is the conversation's id: random (v4; older ones uuidv7), never an order in time — the
+// lists' cursor is (start, id).
+func (x Row) ID() uuid.UUID { return x.id }
+
+// SeenStart is the start the reader knows (SeenStart in SQL): what they heard, else the whole's.
+func (x Row) SeenStart() time.Time {
+	if x.heardStart != nil {
+		return *x.heardStart
+	}
+	return x.started
+}
+
+// Proto shows a conversation row as its access allows (me: the reader, among a partial
 // reader's people).
-func (x convRow) proto(me uuid.UUID) *v1.Conversation {
+func (x Row) Proto(me uuid.UUID) *v1.Conversation {
 	access := v1.ConversationAccess(x.access)
 	out := &v1.Conversation{Id: x.id.String(), WorkspaceId: x.ws.String(), RoomId: x.room.String(), StartedAt: timestamppb.New(x.started),
 		SpeechMs: x.speech, Status: StatusOf(x.status), Access: access, AudioDeleted: x.audioGone}
@@ -207,6 +239,15 @@ func (x convRow) proto(me uuid.UUID) *v1.Conversation {
 		}
 		out.RemarkCount = uint32(x.remarks) //nolint:gosec // a conversation's remarks
 	case v1.ConversationAccess_CONVERSATION_ACCESS_PARTIAL:
+		// Only the bounds of what they heard (ADR-0181 §6.4): not when the whole began or ended,
+		// nor whether it still goes on — no status, and the end is that of the last remark heard
+		// whether the conversation is open or not. Without a heard span (HeardSpan is NULL for a
+		// partial reader only where they manage the room's recordings, Times) the times and the
+		// status of the whole stay: they are that reader's by MANAGE_RECORDINGS.
+		if x.heardStart != nil && x.heardEnd != nil && x.heardSpeech != nil {
+			out.Status = v1.ConversationStatus_CONVERSATION_STATUS_UNSPECIFIED
+			out.StartedAt, out.EndedAt, out.SpeechMs = timestamppb.New(*x.heardStart), timestamppb.New(*x.heardEnd), *x.heardSpeech
+		}
 		people := x.authors
 		if me != uuid.Nil && !contains(people, me) {
 			people = append(people, me)
@@ -215,6 +256,49 @@ func (x convRow) proto(me uuid.UUID) *v1.Conversation {
 		out.RemarkCount = uint32(x.remarks) //nolint:gosec // a conversation's remarks
 	}
 	return out
+}
+
+// NamePeople fills participant_names of conversations (participant_ids as shown) with the labels
+// of their workspace (Names; an id without a user — unknownLabel).
+func NamePeople(ctx context.Context, q *sqlc.Queries, convs ...*v1.Conversation) error {
+	byWS := map[uuid.UUID][]uuid.UUID{}
+	for _, c := range convs {
+		ws, err := uuid.Parse(c.GetWorkspaceId())
+		if err != nil {
+			return err
+		}
+		for _, p := range c.GetParticipantIds() {
+			if id, err := uuid.Parse(p); err == nil {
+				byWS[ws] = append(byWS[ws], id)
+			}
+		}
+	}
+	names := make(map[uuid.UUID]map[uuid.UUID]string, len(byWS))
+	for ws, ids := range byWS {
+		m, err := Names(ctx, q, ws, ids)
+		if err != nil {
+			return err
+		}
+		names[ws] = m
+	}
+	for _, c := range convs {
+		if len(c.GetParticipantIds()) == 0 {
+			continue
+		}
+		m := names[uuid.MustParse(c.GetWorkspaceId())]
+		c.ParticipantNames = make([]string, len(c.GetParticipantIds()))
+		for i, p := range c.GetParticipantIds() {
+			n := ""
+			if id, err := uuid.Parse(p); err == nil {
+				n = m[id]
+			}
+			if n == "" {
+				n = unknownLabel
+			}
+			c.ParticipantNames[i] = n
+		}
+	}
+	return nil
 }
 
 func ids(us []uuid.UUID) []string {
@@ -268,7 +352,11 @@ func (s *Service) listRoom(w http.ResponseWriter, r *http.Request) error {
 		}
 		before = &id
 	}
-	v, _ := roomViewer(ctx, roomID, acc)
+	open, err := s.open(ctx, acc.WorkspaceID)
+	if err != nil {
+		return err
+	}
+	v, _ := roomViewer(ctx, roomID, acc, open)
 	out := &v1.ListConversationsResponse{Conversations: []*v1.Conversation{}}
 	if v.Empty() {
 		httpx.Write(w, http.StatusOK, out)
@@ -276,13 +364,13 @@ func (s *Service) listRoom(w http.ResponseWriter, r *http.Request) error {
 	}
 	var a args
 	b := v.Bind(a.add)
-	sql := "SELECT " + convColumns(b) + " FROM crr_conversations c WHERE c.workspace_id = " + a.add(acc.WorkspaceID) +
+	sql := "SELECT " + Columns(b) + " FROM crr_conversations c" + b.HeardSpan("c") + " WHERE c.workspace_id = " + a.add(acc.WorkspaceID) +
 		" AND c.room_id = " + a.add(roomID) + " AND " + b.Listed("c")
 	if f.from != nil {
-		sql += " AND c.started_at >= " + a.add(*f.from)
+		sql += " AND " + SeenStart("c") + " >= " + a.add(*f.from)
 	}
 	if f.to != nil {
-		sql += " AND c.started_at < " + a.add(*f.to)
+		sql += " AND " + SeenStart("c") + " < " + a.add(*f.to)
 	}
 	if len(f.people) > 0 {
 		sql += " AND " + b.PeopleSQL("c", a.add(f.people))
@@ -292,13 +380,13 @@ func (s *Service) listRoom(w http.ResponseWriter, r *http.Request) error {
 			" AND bc.room_id = " + a.add(roomID) + ")" // a cursor of this room only: a foreign id must not place another room's conversation in time
 	}
 	sql += " ORDER BY c.started_at DESC, c.id DESC LIMIT " + strconv.Itoa(limit+1)
-	var list []convRow
+	var list []Row
 	err = s.db.ReadTx(ctx, func(tx pgx.Tx) error {
 		rows, err := tx.Query(ctx, sql, a.vals...)
 		if err != nil {
 			return err
 		}
-		list, err = pgx.CollectRows(rows, scanConv)
+		list, err = pgx.CollectRows(rows, ScanRow)
 		return err
 	})
 	if err != nil {
@@ -309,10 +397,74 @@ func (s *Service) listRoom(w http.ResponseWriter, r *http.Request) error {
 		out.NextBefore = list[len(list)-1].id.String()
 	}
 	for _, x := range list {
-		out.Conversations = append(out.Conversations, x.proto(v.User))
+		out.Conversations = append(out.Conversations, x.Proto(v.User))
+	}
+	if err := NamePeople(ctx, s.db.Q, out.Conversations...); err != nil {
+		return err
 	}
 	httpx.Write(w, http.StatusOK, out)
 	return nil
+}
+
+// RemarkColumns are the columns of a remark p (crr_phrases) as ScanRemark reads them.
+const RemarkColumns = "p.id, p.author_user_id, p.author_kind, p.started_at, p.duration_ms, p.text, p.asr_status, p.blob_key IS NOT NULL"
+
+// Remark is a remark as read with RemarkColumns.
+type Remark = remarkRow
+
+// ScanRemark scans a row of RemarkColumns.
+func ScanRemark(r pgx.CollectableRow) (Remark, error) {
+	var x remarkRow
+	err := r.Scan(&x.id, &x.author, &x.kind, &x.started, &x.duration, &x.text, &x.status, &x.audio)
+	return x, err
+}
+
+// ScanChunkRemark scans a row of a chunk's id followed by RemarkColumns.
+func ScanChunkRemark(r pgx.Rows, chunk *uuid.UUID, x *Remark) error {
+	return r.Scan(chunk, &x.id, &x.author, &x.kind, &x.started, &x.duration, &x.text, &x.status, &x.audio)
+}
+
+// RemarkProtos shows remarks of workspace ws, their authors labelled as the transcript names
+// them (current names: nothing of a name is kept with a remark).
+func RemarkProtos(ctx context.Context, q *sqlc.Queries, ws uuid.UUID, remarks []Remark) ([]*v1.ConversationRemark, error) {
+	seen := map[uuid.UUID]bool{}
+	var authors []uuid.UUID
+	for _, x := range remarks {
+		if x.author != nil && !seen[*x.author] {
+			seen[*x.author] = true
+			authors = append(authors, *x.author)
+		}
+	}
+	names, err := Names(ctx, q, ws, authors)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]*v1.ConversationRemark, 0, len(remarks))
+	for _, x := range remarks {
+		out = append(out, x.proto(names))
+	}
+	return out, nil
+}
+
+// proto shows a remark with its author's label from names.
+func (x remarkRow) proto(names map[uuid.UUID]string) *v1.ConversationRemark {
+	rm := &v1.ConversationRemark{Id: x.id.String(), StartedAt: timestamppb.New(x.started), DurationMs: x.duration, Status: remarkStatus(x.status), HasAudio: x.audio}
+	switch {
+	case x.kind == "sip":
+		rm.Name = phoneLabel
+	case x.author == nil:
+		rm.Name = deletedLabel
+	default:
+		rm.UserId = x.author.String()
+		rm.Name = names[*x.author]
+		if rm.Name == "" {
+			rm.Name = unknownLabel
+		}
+	}
+	if x.text != nil {
+		rm.Text = strings.TrimSpace(*x.text)
+	}
+	return rm
 }
 
 // remarkRow is a remark as read.
@@ -337,16 +489,16 @@ func (s *Service) getConversation(w http.ResponseWriter, r *http.Request) error 
 	if v.Empty() {
 		return httpx.NotFound("conversation")
 	}
-	var conv convRow
+	var conv Row
 	var remarks []remarkRow
 	err = s.db.ReadTx(ctx, func(tx pgx.Tx) error {
 		var a args
 		b := v.Bind(a.add)
-		rows, err := tx.Query(ctx, "SELECT "+convColumns(b)+" FROM crr_conversations c WHERE c.id = "+a.add(c.ID)+" AND "+b.Listed("c"), a.vals...)
+		rows, err := tx.Query(ctx, "SELECT "+Columns(b)+" FROM crr_conversations c"+b.HeardSpan("c")+" WHERE c.id = "+a.add(c.ID)+" AND "+b.Listed("c"), a.vals...)
 		if err != nil {
 			return err
 		}
-		list, err := pgx.CollectRows(rows, scanConv)
+		list, err := pgx.CollectRows(rows, ScanRow)
 		if err != nil {
 			return err
 		}
@@ -359,45 +511,25 @@ func (s *Service) getConversation(w http.ResponseWriter, r *http.Request) error 
 		}
 		var ra args
 		rb := v.Bind(ra.add)
-		rows, err = tx.Query(ctx, "SELECT p.id, p.author_user_id, p.author_kind, p.started_at, p.duration_ms, p.text, p.asr_status, p.blob_key IS NOT NULL"+
+		rows, err = tx.Query(ctx, "SELECT "+RemarkColumns+
 			" FROM crr_phrases p WHERE p.conversation_id = "+ra.add(c.ID)+" AND "+rb.Remark("p")+
 			" ORDER BY p.started_at, p.id LIMIT "+strconv.Itoa(remarksMax), ra.vals...)
 		if err != nil {
 			return err
 		}
-		remarks, err = pgx.CollectRows(rows, func(r pgx.CollectableRow) (remarkRow, error) {
-			var x remarkRow
-			err := r.Scan(&x.id, &x.author, &x.kind, &x.started, &x.duration, &x.text, &x.status, &x.audio)
-			return x, err
-		})
+		remarks, err = pgx.CollectRows(rows, ScanRemark)
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	names, err := s.labels(ctx, c.WorkspaceID, remarks)
+	shown, err := RemarkProtos(ctx, s.db.Q, c.WorkspaceID, remarks)
 	if err != nil {
 		return err
 	}
-	out := &v1.GetConversationResponse{Conversation: conv.proto(v.User), Remarks: make([]*v1.ConversationRemark, 0, len(remarks))}
-	for _, x := range remarks {
-		rm := &v1.ConversationRemark{Id: x.id.String(), StartedAt: timestamppb.New(x.started), DurationMs: x.duration, Status: remarkStatus(x.status), HasAudio: x.audio}
-		switch {
-		case x.kind == "sip":
-			rm.Name = phoneLabel
-		case x.author == nil:
-			rm.Name = deletedLabel
-		default:
-			rm.UserId = x.author.String()
-			rm.Name = names[*x.author]
-			if rm.Name == "" {
-				rm.Name = unknownLabel
-			}
-		}
-		if x.text != nil {
-			rm.Text = strings.TrimSpace(*x.text)
-		}
-		out.Remarks = append(out.Remarks, rm)
+	out := &v1.GetConversationResponse{Conversation: conv.Proto(v.User), Remarks: shown}
+	if err := NamePeople(ctx, s.db.Q, out.Conversation); err != nil {
+		return err
 	}
 	httpx.Write(w, http.StatusOK, out)
 	return nil
@@ -415,17 +547,6 @@ func remarkStatus(s string) v1.RemarkStatus {
 	return v1.RemarkStatus_REMARK_STATUS_PENDING
 }
 
-// labels names the authors of remarks as the transcript does (summary.go names).
-func (s *Service) labels(ctx context.Context, ws uuid.UUID, remarks []remarkRow) (map[uuid.UUID]string, error) {
-	phrases := make([]sqlc.CrrPhrase, 0, len(remarks))
-	for _, x := range remarks {
-		if x.author != nil {
-			phrases = append(phrases, sqlc.CrrPhrase{AuthorUserID: x.author})
-		}
-	}
-	return s.names(ctx, ws, phrases)
-}
-
 // remarkAudio: GET /api/conversations/{id}/remarks/{rid}/audio — the remark's Ogg/Opus for an
 // <audio> element (ADR-0181 §5.6: no WebAudio, docs/02), when the caller may read the remark.
 func (s *Service) remarkAudio(w http.ResponseWriter, r *http.Request) error {
@@ -438,7 +559,7 @@ func (s *Service) remarkAudio(w http.ResponseWriter, r *http.Request) error {
 	if err != nil {
 		return err
 	}
-	if v.Empty() {
+	if v.Empty() || Agent(ctx) { // no audio for agents, the `conversations` scope is text (ADR-0181 addendum)
 		return httpx.NotFound("remark")
 	}
 	var key *string
@@ -463,7 +584,8 @@ func (s *Service) remarkAudio(w http.ResponseWriter, r *http.Request) error {
 	}
 	defer func() { _ = body.Close() }()
 	w.Header().Set("Content-Type", "audio/ogg")
-	w.Header().Set("Cache-Control", "private, max-age=3600")
+	// no-store: a deleted remark or a lost access must not keep playing from a cache (ADR-0181 §6.4).
+	w.Header().Set("Cache-Control", "private, no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	http.ServeContent(w, r, "", meta.ModTime, body)
 	return nil
@@ -500,7 +622,7 @@ func (s *Service) deleteConversation(w http.ResponseWriter, r *http.Request) err
 		}
 		batch := make([]audioRow, len(rows))
 		for i, x := range rows {
-			batch[i] = audioRow{id: x.ID, conv: x.ConversationID, ws: x.WorkspaceID, started: x.StartedAt, key: x.BlobKey, bytes: x.Bytes}
+			batch[i] = audioRow{id: x.ID, conv: x.ConversationID, started: x.StartedAt, key: x.BlobKey}
 		}
 		if err := s.deleteAudio(ctx, batch); err != nil {
 			return err
@@ -514,13 +636,19 @@ func (s *Service) deleteConversation(w http.ResponseWriter, r *http.Request) err
 		}); err != nil {
 			return err
 		}
-		s.Notify(ctx, c.ID)
+		s.NotifyByPerson(ctx, c.ID)
 		if len(left) > 0 {
 			// The store refused some objects: their remarks still play. Not a success — the
 			// person asks again (the journal already has the attempt).
 			return httpx.Unavailable(errors.New("crr: some audio could not be deleted"))
 		}
 	} else {
+		// Its people, while its presence and remarks are still there: who heard nothing of it
+		// must not learn that it was (ADR-0181 §6.4).
+		full, partial, herr := s.hearers(ctx, c.ID)
+		if herr != nil { // the bit holders still learn of it; the people reload on open
+			slog.WarnContext(ctx, "crr: conversation event audience", "conversation", c.ID, "err", herr)
+		}
 		gone, err := s.deleteByPerson(ctx, c, actor, what)
 		if err != nil {
 			return err
@@ -528,7 +656,7 @@ func (s *Service) deleteConversation(w http.ResponseWriter, r *http.Request) err
 		if !gone {
 			return httpx.NotFound("conversation") // deleted by someone else meanwhile
 		}
-		s.NotifyDeleted(ctx, c)
+		s.NotifyDeleted(ctx, c, append(full, partial...))
 	}
 	w.WriteHeader(http.StatusNoContent)
 	return nil

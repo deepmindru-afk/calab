@@ -46,6 +46,7 @@ import {
   ListBoardCategoriesResponseSchema,
   SetBoardOrderRequestSchema,
   SetBoardFavoritesRequestSchema,
+  SetBoardProjectFavoritesRequestSchema,
   SetBoardPlacementsRequestSchema,
   CreateBoardFavoriteFolderRequestSchema,
   UpdateBoardFavoriteFolderRequestSchema,
@@ -61,7 +62,11 @@ import {
   CreateBoardMilestoneRequestSchema,
   ConvertTaskToProjectResponseSchema,
   CreateBoardProjectRequestSchema,
+  AddBoardProjectDocumentRequestSchema,
+  BoardProjectDocumentsResponseSchema,
+  ListBoardProjectDocumentsResponseSchema,
   ListBoardProjectsResponseSchema,
+  SetBoardProjectDocumentsOrderRequestSchema,
   UpdateBoardProjectRequestSchema,
   CreateBoardRequestSchema,
   CreateBoardStatusRequestSchema,
@@ -164,7 +169,13 @@ import {
   CreateWikiLinkRequestSchema,
   CreateWikiPageRequestSchema,
   EmptyWikiTrashResponseSchema,
+  ListWikiPageCommentsResponseSchema,
+  CreateWikiPageCommentRequestSchema,
+  UpdateWikiPageCommentRequestSchema,
+  WikiPageCommentResponseSchema,
   ListWikiPagesResponseSchema,
+  ListWikiTemplatesResponseSchema,
+  SetWikiPageTemplateRequestSchema,
   PublicWikiPageSchema,
   PublicDiskFileSchema,
   PublicDiskFolderSchema,
@@ -177,7 +188,10 @@ import {
   WikiPermissionEntrySchema,
   WikiPermissionsResponseSchema,
   WikiSettingsSchema,
+  WikiPageInfoResponseSchema,
   WikiVersionsResponseSchema,
+  WikiSubscribersResponseSchema,
+  ListWikiNoticesResponseSchema,
 } from '@calaba/protocol';
 import {
   AdminGetWorkspaceResponseSchema,
@@ -283,6 +297,7 @@ import {
   RecordingCardSchema,
   ForwardSchema,
   BirthdaySchema,
+  AutorecordSkipReason,
   RecordingStatus,
   RoomRecordingSchema,
   GetSipSettingsResponseSchema,
@@ -458,6 +473,8 @@ import {
   ListRoomInvitesResponseSchema,
   ListRoomsResponseSchema,
   ListSessionsResponseSchema,
+  UpdateSessionRequestSchema,
+  GrantBotDelegationRequestSchema,
   ListWorkspacesResponseSchema,
   LoginRequestSchema,
   LoginResponseSchema,
@@ -527,8 +544,13 @@ import {
   SearchType,
   ListConversationsResponseSchema,
   GetConversationResponseSchema,
+  AskConversationsRequestSchema,
+  AskConversationsResponseSchema,
+  AskConversationsResult,
   ConversationAccess,
   ConversationSchema,
+  ConversationRemarkSchema,
+  ConversationCitationSchema,
   VoiceInfoSchema,
   UserSchema,
   UserSettingsSchema,
@@ -627,6 +649,7 @@ import {
   PASSWORD,
   RECORDING_RESULT,
   RECORDING_SPEAKERS,
+  VOICE_WAVEFORM,
   buildState,
   builtinRoles,
   defaultSettings,
@@ -719,6 +742,7 @@ export {
   RECORDING_FIXTURE,
   RECORDING_RESULT,
   CODE_FIXTURE,
+  VOICE_WAVEFORM,
   mockId,
   type Scenario,
 } from './fixtures';
@@ -963,6 +987,8 @@ export interface MockServer {
     /** A forwarded copy (ADR-0033): posted by `by`, marked «Переслано от» `authorId`. */
     forward?: MockForward & { by: string };
   }): Message;
+  /** ADR-0181 §2: the server's chat line «Запись не началась: все слоты заняты» (SYSTEM message, MESSAGE_CREATE) in `roomId`, by the room's organizer. */
+  injectAutorecordSkipped(roomId: string, byUserId: string): Message;
   /** Moves a card on (MESSAGE_UPDATE), like the server's upload worker. */
   updateRecordingCard(messageId: string, patch: RecordingCardPatch): void;
   /**
@@ -980,6 +1006,12 @@ export interface MockServer {
    * one heard in part, one seen as times only). Takes effect at the next READY.
    */
   seedConversations(nowMs: number): void;
+  /**
+   * ADR-0186: RAG runs in «Команда Calab» (rag_available, at the next READY) and POST
+   * /api/conversations/ask answers `result` over the fixture archive (OK: three citations of the
+   * planning; others: the sources only).
+   */
+  seedAsk(result?: AskConversationsResult): void;
   /**
    * ADR-0044: a temporary voice room as POST …/rooms/temp by `createdBy` (default Анна) → ROOM_CREATE,
    * with its link (members-only unless `guests`); `expiresAtMs` absolute (a visual test's clock).
@@ -1162,11 +1194,13 @@ export async function startMockServer(opts: MockServerOptions = {}): Promise<Moc
     holdSipContacts: () => impl.holdSipContacts(),
     advanceSipPersonal: (st, r) => impl.advanceSipPersonal(st, r),
     injectRecordingCard: (a) => impl.injectRecordingCard(a),
+    injectAutorecordSkipped: (r, by) => impl.injectAutorecordSkipped(r, by),
     updateRecordingCard: (id, patch) => impl.updateRecordingCard(id, patch),
     setBirthday: (u, b, card) => impl.setBirthday(u, b, card),
     setBirthdayHidden: (u, hidden) => impl.setBirthdayHidden(u, hidden),
     setClock: (ms) => impl.setClock(ms),
     seedConversations: (ms) => impl.seedConversations(ms),
+    seedAsk: (r) => impl.seedAsk(r),
     addTempRoom: (a) => impl.addTempRoom(a),
     expireTempRooms: (ms) => impl.expireTempRooms(ms),
     seedBots: () => impl.seedBots(),
@@ -2108,7 +2142,7 @@ class MockImpl {
       .filter((r) => r.workspaceId === wsId && r.type !== RoomType.TASK && this.canView(r, userId))
       .sort((a, b) => a.position - b.position || a.id.localeCompare(b.id));
     const members = this.membersOf(wsId);
-    const boards = m && m.role !== WorkspaceRole.GUEST ? this.boards.snapshot(wsId, userId) : { boards: [], unreadTaskIds: [], boardCategories: [], boardFavoriteFolders: [] };
+    const boards = m && m.role !== WorkspaceRole.GUEST ? this.boards.snapshot(wsId, userId) : { boards: [], unreadTaskIds: [], boardCategories: [], boardFavoriteFolders: [], boardProjectFavorites: [] };
     return create(WorkspaceSnapshotSchema, {
       ...(ws ? { workspace: ws } : {}),
       role: m?.role ?? WorkspaceRole.UNSPECIFIED,
@@ -2130,6 +2164,7 @@ class MockImpl {
       badges: this.badgesOf(wsId),
       departments: this.departmentsOf(wsId),
       crrAvailable: this.crrWorkspaces.has(wsId) && m?.role !== WorkspaceRole.GUEST,
+      ragAvailable: this.ragWorkspaces.has(wsId) && this.crrWorkspaces.has(wsId) && m?.role !== WorkspaceRole.GUEST,
       backgrounds: this.backgroundsOf(wsId),
       sounds: this.soundsOf(wsId),
       activeEvents: m ? this.activeEvents(wsId, userId) : [],
@@ -2137,6 +2172,7 @@ class MockImpl {
       unreadTaskIds: boards.unreadTaskIds,
       boardCategories: boards.boardCategories,
       boardFavoriteFolders: boards.boardFavoriteFolders,
+      boardProjectFavorites: boards.boardProjectFavorites,
       // ADR-0073 §5: the newest live message of every room, as the room-list preview (server: first 200 chars).
       roomLastMessages: Object.fromEntries(
         rooms.flatMap((r): [string, DmLastMessage][] => {
@@ -3822,6 +3858,17 @@ class MockImpl {
         .filter((x) => !s().revokedSessions.has(x.id))
         .map((x) => create(SessionSchema, { ...x, current: x.id === sessionId }));
       sendMsg(c.res, 200, ListSessionsResponseSchema, { sessions });
+    });
+
+    // ADR-0181 addendum: the `conversations` scope of my own MCP connection.
+    this.route('PATCH', '/api/me/sessions/:id', (c) => {
+      const { user, sessionId } = this.auth(c);
+      const id = c.params[0] ?? '';
+      const sess = (s().sessions.get(user.user.id) ?? []).find((x) => x.id === id);
+      if (!sess || s().revokedSessions.has(id) || !sess.deviceName.startsWith('MCP · ')) throw notFound('session not found');
+      const b = parseBody(c, UpdateSessionRequestSchema);
+      if (b.mcpConversations !== undefined) sess.mcpConversations = b.mcpConversations;
+      sendMsg(c.res, 200, SessionSchema, { ...sess, current: sess.id === sessionId });
     });
 
     this.route('DELETE', '/api/me/sessions/:id', (c) => {
@@ -5703,7 +5750,8 @@ class MockImpl {
       sendMsg(c.res, status, GetBotResponseSchema, {
         bot: this.botOut(bot, bot.ownerUserId === me),
         onBehalfUserIds: ds.map((d) => d.userId),
-        delegations: ds,
+        // The `conversations` scope is shown only on my own row (the server's rule).
+        delegations: ds.map((d) => ({ ...d, conversations: d.userId === me && !!d.conversations })),
         invites: bot.delegationInvites?.[wsId] ?? [],
       });
     };
@@ -5722,6 +5770,8 @@ class MockImpl {
       selfOnly(me, userId);
       const ds = bot.delegations?.[wsId] ?? [];
       if (!ds.some((d) => d.userId === me)) bot.delegations = { ...bot.delegations, [wsId]: [...ds, { userId: me, since: tick(s()) }] };
+      const b = parseBody(c, GrantBotDelegationRequestSchema);
+      if (b.conversations !== undefined) bot.delegations = { ...bot.delegations, [wsId]: (bot.delegations?.[wsId] ?? []).map((d) => (d.userId === me ? { ...d, conversations: b.conversations } : d)) };
       bot.delegationInvites = { ...bot.delegationInvites, [wsId]: (bot.delegationInvites?.[wsId] ?? []).filter((i) => i.userId !== me) };
       delegationState(c);
     });
@@ -7890,6 +7940,14 @@ class MockImpl {
   private conversations: MockConversation[] = [];
   private crrWorkspaces = new Set<string>();
 
+  private ragWorkspaces = new Set<string>();
+  private askResult = AskConversationsResult.OK;
+
+  seedAsk(result = AskConversationsResult.OK): void {
+    this.ragWorkspaces.add(IDS.workspaces.main);
+    this.askResult = result;
+  }
+
   seedConversations(nowMs: number): void {
     this.crrWorkspaces.add(IDS.workspaces.main);
     this.conversations = conversationFixtures(IDS.workspaces.main, IDS.rooms.meeting, nowMs, { anna: IDS.users.anna, boris: IDS.users.boris, vera: IDS.users.vera });
@@ -7954,6 +8012,45 @@ class MockImpl {
       const f = this.state.files.get(IDS.files.voice);
       if (!f) throw notFound('remark not found');
       send(c.res, 200, f.bytes, 'audio/ogg', { 'Cache-Control': 'private, max-age=3600' });
+    });
+    // ADR-0186 step 2: the answer over the fixture — the planning's remarks cited, the part heard as a source.
+    this.route('POST', '/api/conversations/ask', (c) => {
+      this.uid(c);
+      const b = parseBody(c, AskConversationsRequestSchema);
+      if (!this.ragWorkspaces.has(b.workspaceId)) throw notFound('workspace not found');
+      const remarkOut = (r: MockConversation['remarks'][number]): MessageInitShape<typeof ConversationRemarkSchema> => ({
+        id: r.id,
+        userId: r.userId,
+        name: r.name,
+        startedAt: timestampFromMs(r.atMs),
+        durationMs: r.durationMs,
+        text: r.text,
+        status: r.status,
+        hasAudio: r.hasAudio,
+      });
+      const plan = this.conversations.find((x) => x.id === 'cv-1');
+      const part = this.conversations.find((x) => x.id === 'cv-3');
+      const hits = [
+        ...(plan ? [{ conversation: this.conversationOut(plan), remarks: plan.remarks.slice(2, 5).map(remarkOut), score: 0.4 }] : []),
+        ...(part ? [{ conversation: this.conversationOut(part), remarks: part.remarks.slice(0, 1).map(remarkOut), score: 0.2 }] : []),
+      ];
+      const ok = this.askResult === AskConversationsResult.OK && plan;
+      const cite = (n: number, i: number): MessageInitShape<typeof ConversationCitationSchema> => {
+        const r = plan?.remarks[i];
+        return { n, conversationId: 'cv-1', remarkId: r?.id ?? '', roomId: plan?.roomId ?? '', ...(r ? { at: timestampFromMs(r.atMs) } : {}) };
+      };
+      sendMsg(c.res, 200, AskConversationsResponseSchema, {
+        result: this.askResult,
+        hits,
+        ...(ok
+          ? {
+              answer:
+                'Релиз 4.34 решили выпустить в пятницу, если миграция пройдёт на стенде [1]. Борис прогонит миграцию на копии базы до четверга [2], Вера обновит скриншоты в сторе к пятнице [3].',
+              citations: [cite(1, 3), cite(2, 4), cite(3, 2)],
+              model: 'mock-model',
+            }
+          : {}),
+      });
     });
     this.route('DELETE', '/api/conversations/:id', (c) => {
       this.uid(c);
@@ -8106,6 +8203,25 @@ class MockImpl {
     list.push(msg);
     this.state.messages.set(room.id, list);
     this.toWorkspace(room.workspaceId, { event: { case: 'messageCreate', value: { workspaceId: room.workspaceId, message: msg } } }, room.id);
+  }
+
+  injectAutorecordSkipped(roomId: string, byUserId: string): Message {
+    const room = this.state.rooms.get(roomId);
+    if (!room) throw notFound('room not found');
+    const list = this.state.messages.get(room.id) ?? [];
+    const msg = create(MessageSchema, {
+      id: nextId(this.state, 'message'),
+      roomId: room.id,
+      authorId: byUserId,
+      content: '',
+      kind: MessageKind.SYSTEM,
+      system: { payload: { case: 'autorecordSkipped', value: { reason: AutorecordSkipReason.NO_SLOT } } },
+      createdAt: tick(this.state),
+    });
+    list.push(msg);
+    this.state.messages.set(room.id, list);
+    this.toWorkspace(room.workspaceId, { event: { case: 'messageCreate', value: { workspaceId: room.workspaceId, message: msg } } }, room.id);
+    return msg;
   }
 
   injectRecordingCard(a: {
@@ -8313,6 +8429,23 @@ class MockImpl {
         sendMsg(c.res, 200, RetryRecordingResponseSchema, { recording: card });
       });
     }
+
+    // «Перезапустить транскрибацию и саммари» (CBF-280): DONE with its audio kept, or FAILED
+    // after the file reached GPTunneL while our copy is here → UPLOADING (a new recording in
+    // GPTunneL); the card follows the re-run by MESSAGE_UPDATE.
+    this.route('POST', '/api/rooms/:id/recordings/:rid/retranscribe', (c) => {
+      const { room } = this.recordingRoom(c);
+      const msg = (s().messages.get(room.id) ?? []).find((m) => m.system?.payload.case === 'recording' && m.system.payload.value.recordingId === c.params[1]);
+      const p = msg?.system?.payload;
+      if (!msg || p?.case !== 'recording') throw notFound('recording not found');
+      const card = p.value;
+      const busy = card.status === RecordingStatus.RECORDING || card.status === RecordingStatus.UPLOADING || card.status === RecordingStatus.PROCESSING;
+      const noAudio = (card.status === RecordingStatus.DONE && !card.audioUntil) || (card.status === RecordingStatus.FAILED && (card.notUploaded || card.fileGone));
+      if (busy) throw conflict('the recording is still being processed');
+      if (noAudio) throw new HttpError(409, ErrorCode.FILE_GONE, 'no audio left to send');
+      this.updateRecordingCard(msg.id, { status: RecordingStatus.UPLOADING, error: '' });
+      sendMsg(c.res, 200, RetryRecordingResponseSchema, { recording: card });
+    });
 
     // The transcript kept on the server (docs/09 #47): VIEW_ROOM; 404 without one.
     this.route('GET', '/api/rooms/:id/recordings/:rid/transcript', (c) => {
@@ -9261,7 +9394,7 @@ class MockImpl {
 
     this.boardRoute('GET', '/api/workspaces/:id/boards', (c, me) => {
       const archived = q(c, 'archived') === '1';
-      sendMsg(c.res, 200, ListBoardsResponseSchema, { boards: b().listBoards(c.params[0] ?? '', me, archived), favoriteFolders: archived ? [] : b().foldersOf(c.params[0] ?? '', me) });
+      sendMsg(c.res, 200, ListBoardsResponseSchema, { boards: b().listBoards(c.params[0] ?? '', me, archived), favoriteFolders: archived ? [] : b().foldersOf(c.params[0] ?? '', me), boardProjectFavorites: archived ? [] : b().projectFavoritesOf(c.params[0] ?? '', me) });
     });
     this.boardRoute('POST', '/api/workspaces/:id/boards', (c, me) => {
       const r = parseBody(c, CreateBoardRequestSchema);
@@ -9322,6 +9455,17 @@ class MockImpl {
     });
     this.boardRoute('DELETE', '/api/workspaces/:id/boards/favorite-folders/:fid', (c, me) => {
       b().deleteFavFolder(c.params[0] ?? '', me, c.params[1] ?? '');
+      noContent(c.res);
+    });
+    // ADR-0184: my pinned board projects.
+    for (const [method, on] of [['PUT', true], ['DELETE', false]] as const) {
+      this.boardRoute(method, '/api/boards/:id/projects/:pid/favorite', (c, me) => {
+        b().setProjectFavorite(c.params[0] ?? '', c.params[1] ?? '', me, on);
+        noContent(c.res);
+      });
+    }
+    this.boardRoute('PUT', '/api/workspaces/:id/boards/project-favorites', (c, me) => {
+      b().setProjectFavoriteItems(c.params[0] ?? '', me, [...parseBody(c, SetBoardProjectFavoritesRequestSchema).projectIds]);
       noContent(c.res);
     });
     // ADR-0180: my placement of boards in my column.
@@ -9448,6 +9592,22 @@ class MockImpl {
       sendMsg(c.res, 200, BoardResponseSchema, { board: b().updateProject(c.params[0] ?? '', me, c.params[1] ?? '', r) });
     });
     this.boardRoute('DELETE', '/api/boards/:id/projects/:pid', (c, me) => sendMsg(c.res, 200, BoardResponseSchema, { board: b().deleteProject(c.params[0] ?? '', me, c.params[1] ?? '') }));
+    // project documents (CBF-293): the wiki pages attached to a project
+    this.boardRoute('GET', '/api/boards/:id/projects/:pid/documents', (c, me) =>
+      sendMsg(c.res, 200, ListBoardProjectDocumentsResponseSchema, { documents: b().listProjectDocuments(c.params[0] ?? '', c.params[1] ?? '', me) }),
+    );
+    this.boardRoute('POST', '/api/boards/:id/projects/:pid/documents', (c, me) => {
+      const r = parseBody(c, AddBoardProjectDocumentRequestSchema);
+      sendMsg(c.res, 201, BoardProjectDocumentsResponseSchema, { documents: b().addProjectDocument(c.params[0] ?? '', c.params[1] ?? '', me, r.wikiPageId) });
+    });
+    this.boardRoute('PUT', '/api/boards/:id/projects/:pid/documents/order', (c, me) => {
+      const r = parseBody(c, SetBoardProjectDocumentsOrderRequestSchema);
+      sendMsg(c.res, 200, BoardProjectDocumentsResponseSchema, { documents: b().setProjectDocumentsOrder(c.params[0] ?? '', c.params[1] ?? '', me, r.wikiPageIds) });
+    });
+    this.boardRoute('DELETE', '/api/boards/:id/projects/:pid/documents/:page', (c, me) => {
+      b().removeProjectDocument(c.params[0] ?? '', c.params[1] ?? '', me, c.params[2] ?? '');
+      noContent(c.res);
+    });
     this.boardRoute('POST', '/api/tasks/:id/convert-to-project', (c, me) => sendMsg(c.res, 201, ConvertTaskToProjectResponseSchema, b().convertToProject(c.params[0] ?? '', me)));
     // views
     this.boardRoute('GET', '/api/boards/:id/views', (c, me) => sendMsg(c.res, 200, ListBoardViewsResponseSchema, { views: b().getBoard(c.params[0] ?? '', me).views }));
@@ -10077,6 +10237,13 @@ class MockImpl {
             ? { event: { case: 'wikiPageRemove', value: { workspaceId: wsId, pageId: page.id, parentId: page.parentId } } }
             : { event: { case: 'wikiPageUpsert', value: { workspaceId: wsId, page: { ...page, myBits: bits, shared: false, link: undefined } } } };
         }),
+      // CBF-303: the subscribers of a page, to its viewers (the access chain is server-internal).
+      emitSubs: (wsId, page, ids, bitsOf) =>
+        this.fanout((u) => {
+          const bits = this.member(wsId, u) ? bitsOf(u) : 0n;
+          if (!(bits & WIKI_BITS.VIEW)) return null;
+          return { event: { case: 'wikiPageSubscribersUpdate', value: { workspaceId: wsId, pageId: page.id, subscriberIds: [...ids] } } };
+        }),
     });
   }
 
@@ -10097,22 +10264,41 @@ class MockImpl {
     const coverId = nextId(this.state, 'file');
     const coverMeta = create(FileMetaSchema, fileMeta(coverId, ws, U.anna, 'cover.png', 'image/png', coverBytes, at('2026-01-10T10:00:00Z'), { width: 960, height: 240 }));
     this.state.files.set(coverId, { meta: coverMeta, bytes: coverBytes, thumbnail: { bytes: coverBytes, mime: 'image/png' } });
+    // A voice note of the page (CBF-301): the shared voice-note.ogg fixture with its waveform,
+    // and the jingle as an uploaded (titled, no waveform) audio file.
+    const voiceBytes = readFileSync(new URL('./fixtures/voice-note.ogg', import.meta.url));
+    const voiceId = this.storeFile(ws, U.anna, { name: 'voice-2026-01-14-16-00-00.ogg', mime: 'audio/ogg', bytes: voiceBytes }, { durationMs: 5010, waveform: VOICE_WAVEFORM });
+    const jingleBytes = readFileSync(new URL('./fixtures/release-jingle.mp3', import.meta.url));
+    const jingleId = this.storeFile(ws, U.anna, { name: 'Команда Calab - Джингл релиза.mp3', mime: 'audio/mpeg', bytes: jingleBytes });
+    const waveB64 = (() => {
+      let s = '';
+      for (const b of VOICE_WAVEFORM) s += String.fromCharCode(b);
+      return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    })();
     const handbookMd = [
       '## Зачем этот раздел',
       'Здесь собрано всё, что нужно знать новому человеку в команде: как мы работаем, где что лежит и к кому идти с вопросами. Страницы правят все — если видите неточность, исправьте **сразу**.',
+      `![audio](calaba-audio:${voiceId} "=5010 ${waveB64}")`,
       '## Первая неделя',
-      '- [x] Получить доступ к Calab и рабочей почте',
+      '- [x] Получить доступ к Calab и рабочую почту',
       '- [x] Познакомиться с командой на утренней планёрке',
       '- [ ] Пройти онбординг по продукту',
       '- [ ] Выбрать первую задачу с меткой `good first issue`',
       '> Не бойтесь задавать вопросы — лучше спросить дважды, чем гадать.',
       '## Полезные команды',
       '```bash\npnpm install && make gen\npnpm dev:desktop\n```',
+      `![Джингл релиза](calaba-audio:${jingleId})`,
       '## Кто за что отвечает',
       '| Область | Ответственный |\n| --- | --- |\n| Голос и видео | Борис |\n| Дизайн | Вера |\n| Релизы | Анна |',
     ].join('\n\n');
     const handbook = w.put({ workspaceId: ws, title: 'Справочник команды', icon: '📘', cover: coverMeta, ownerId: U.anna, createdAt: at('2026-01-05T09:00:00Z'), updatedAt: at('2026-01-14T16:20:00Z'), updatedBy: U.vera, preview: 'Здесь собрано всё, что нужно знать новому человеку в команде' }, handbookMd);
     w.seedLink(handbook.id, WIKI_PUBLIC_CODE, true);
+    // Comments of the handbook (CBF-302): an open thread with a reply (anna's), a resolved one
+    // (boris's) and one whose anchor points at a phrase no longer in the text («фрагмент удалён»).
+    const openRoot = w.seedComment(handbook.id, U.anna, 'Здесь стоит сослаться на онбординг-чеклист, он уже есть ниже.', { phrase: 'новому человеку', atMs: Date.parse('2026-01-12T11:00:00Z') });
+    w.seedComment(handbook.id, U.boris, 'Да, и добавить ответственных за первый день.', { parentId: openRoot.id, atMs: Date.parse('2026-01-12T11:20:00Z') });
+    w.seedComment(handbook.id, U.boris, 'Спорно: чек-лист ниже уже закрывает это.', { phrase: 'Не бойтесь задавать вопросы', resolved: true, atMs: Date.parse('2026-01-13T09:00:00Z') });
+    w.seedComment(handbook.id, U.vera, 'Старое замечание к удалённому абзацу.', { phrase: 'этого текста давно нет', atMs: Date.parse('2026-01-10T15:00:00Z') });
     const onboarding = w.put({ workspaceId: ws, parentId: handbook.id, title: 'Онбординг', icon: '🚀', ownerId: U.anna }, '## Добро пожаловать\n\nПервые шаги в команде.');
     w.put({ workspaceId: ws, parentId: onboarding.id, title: 'Первый день', ownerId: U.anna }, 'Что сделать в первый день.');
     const processes = w.put({ workspaceId: ws, parentId: handbook.id, title: 'Процессы', icon: '⚙️', ownerId: U.boris, preview: 'Как мы выпускаем релизы и смотрим код' }, 'Как мы выпускаем релизы и смотрим код.');
@@ -10123,8 +10309,17 @@ class MockImpl {
     w.put({ workspaceId: ws, parentId: meetings.id, title: 'Ретро 14.01', ownerId: U.boris }, 'Что получилось, что нет.');
     const drafts = w.put({ workspaceId: ws, title: 'Черновики', icon: '📝', ownerId: U.anna, restricted: true }, 'Наброски.');
     w.perms.set(drafts.id, [create(WikiPermissionEntrySchema, { targetType: PermissionTargetType.USER, targetId: U.boris, allow: WIKI_BITS.VIEW | WIKI_BITS.WRITE })]);
+    // Document templates (CBF-304): ordinary pages with the flag — never tree rows, offered at
+    // creation. «Протокол встречи» carries a filled document; «Отчёт по неделе» a skeleton one.
+    w.put({ workspaceId: ws, title: 'Протокол встречи', icon: '📄', ownerId: U.vera, template: true, updatedAt: at('2026-01-15T09:30:00Z') }, '## Участники\n\n- \n\n## Повестка\n\n1. \n\n## Решения\n\n| Решение | Ответственный | Срок |\n| --- | --- | --- |\n| | | |\n\n## Задачи\n\n- [ ] ');
+    w.put({ workspaceId: ws, title: 'Отчёт по неделе', icon: '📊', ownerId: U.boris, template: true, updatedAt: at('2026-01-11T17:00:00Z') }, '## Что сделано\n\n- \n\n## Цифры недели\n\n| Метрика | Значение |\n| --- | --- |\n| | |\n\n## Планы на следующую неделю\n\n1. ');
     w.put({ workspaceId: ws, title: 'Старый регламент', icon: '📄', ownerId: U.anna, trashedAt: at('2026-01-14T10:00:00Z'), trashedBy: U.anna, trashedRoot: true }, 'Устарело.');
     w.put({ workspaceId: ws, title: 'Заметки Q3', ownerId: U.vera, trashedAt: at('2026-01-13T09:00:00Z'), trashedBy: U.vera, trashedRoot: true }, 'Заметки.');
+    // CBF-303: the handbook's subscribers (its author and Борис); «Встречи» — only Анна, so the
+    // logged-in owner meets the quiet bell.
+    w.seedSubscriber(handbook.id, U.anna, U.anna);
+    w.seedSubscriber(handbook.id, U.boris, U.anna);
+    w.seedSubscriber(meetings.id, U.anna, U.boris);
     w.addVersion(handbook.id, '## Зачем этот раздел\n\nЗдесь собрано всё, что нужно знать новому человеку.\n\n## Первая неделя\n\n- [ ] Получить доступ к Calab\n- [ ] Пройти онбординг', [U.anna], at('2026-01-12T11:00:00Z'));
     w.addVersion(handbook.id, handbookMd.replace('**сразу**', 'сразу').replace('- [x] Познакомиться', '- [ ] Познакомиться'), [U.anna, U.vera], at('2026-01-14T15:40:00Z'));
   }
@@ -10152,6 +10347,10 @@ class MockImpl {
     this.wikiRoute('POST', '/api/workspaces/:id/wiki/pages', (c, me) => {
       const b = parseBody(c, CreateWikiPageRequestSchema);
       sendMsg(c.res, 201, WikiPageResponseSchema, { page: w().create(p0(c), me, b) });
+    });
+    // The workspace's document templates (CBF-304): what creation offers.
+    this.wikiRoute('GET', '/api/workspaces/:id/wiki/templates', (c, me) => {
+      sendMsg(c.res, 200, ListWikiTemplatesResponseSchema, { templates: w().templates(p0(c), me) });
     });
     // Search of the wiki / canvas section only (the one the section's tree uses): the shape of the real server's answer.
     this.wikiRoute('GET', '/api/search', (c, me) => {
@@ -10197,6 +10396,13 @@ class MockImpl {
     });
     this.wikiRoute('POST', '/api/workspaces/:id/wiki/trash/empty', (c, me) => sendMsg(c.res, 200, EmptyWikiTrashResponseSchema, { deleted: w().emptyTrash(p0(c), me) }));
     this.wikiRoute('GET', '/api/workspaces/:id/wiki/settings', (c, me) => sendMsg(c.res, 200, WikiSettingsSchema, { trashDays: w().settings(p0(c), me) }));
+    // The batch resolve of a document chip in a task description (mock-wiki.ts pageInfo).
+    this.wikiRoute('GET', '/api/workspaces/:id/wiki/page-info', (c, me) => {
+      const raw = q(c, 'ids');
+      const ids = raw.split(',').map((x) => x.trim()).filter(Boolean);
+      if (!ids.length || ids.some((x) => !/^[0-9a-f-]{36}$/i.test(x)) || ids.length > 200) throw invalid('ids', 'invalid page ids');
+      sendMsg(c.res, 200, WikiPageInfoResponseSchema, { pages: w().pageInfo(p0(c), me, ids) });
+    });
     this.wikiRoute('PUT', '/api/workspaces/:id/wiki/settings', (c, me) => {
       const b = parseBody(c, WikiSettingsSchema);
       w().setSettings(p0(c), me, b.trashDays);
@@ -10212,6 +10418,10 @@ class MockImpl {
       noContent(c.res);
     });
     this.wikiRoute('GET', '/api/wiki/pages/:id/path', (c, me) => sendMsg(c.res, 200, WikiPathResponseSchema, { pages: w().path(p0(c), me) }));
+    this.wikiRoute('POST', '/api/wiki/pages/:id/template', (c, me) => {
+      const b = parseBody(c, SetWikiPageTemplateRequestSchema);
+      sendMsg(c.res, 200, WikiPageResponseSchema, { page: w().setTemplate(p0(c), me, b.template) });
+    });
     this.wikiRoute('POST', '/api/wiki/pages/:id/trash', (c, me) => sendMsg(c.res, 200, WikiPageResponseSchema, { page: w().trash(p0(c), me) }));
     this.wikiRoute('POST', '/api/wiki/pages/:id/restore', (c, me) => sendMsg(c.res, 200, WikiPageResponseSchema, { page: w().restore(p0(c), me) }));
     this.wikiRoute('GET', '/api/wiki/pages/:id/permissions', (c, me) => sendMsg(c.res, 200, WikiPermissionsResponseSchema, w().permissions(p0(c), me)));
@@ -10234,6 +10444,12 @@ class MockImpl {
       c.res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': String(state.length) });
       c.res.end(Buffer.from(state));
     });
+    // Subscriptions (CBF-303): list / subscribe / unsubscribe, the read mark, the notice history.
+    this.wikiRoute('GET', '/api/wiki/pages/:id/subscribers', (c, me) => sendMsg(c.res, 200, WikiSubscribersResponseSchema, { subscribers: w().listSubscribers(p0(c), me) }));
+    this.wikiRoute('PUT', '/api/wiki/pages/:id/subscribers/:uid', (c, me) => sendMsg(c.res, 200, WikiSubscribersResponseSchema, { subscribers: w().setSubscriber(p0(c), c.params[1] ?? '', me) }));
+    this.wikiRoute('DELETE', '/api/wiki/pages/:id/subscribers/:uid', (c, me) => sendMsg(c.res, 200, WikiSubscribersResponseSchema, { subscribers: w().removeSubscriber(p0(c), c.params[1] ?? '', me) }));
+    this.wikiRoute('PUT', '/api/wiki/pages/:id/read', (c) => noContent(c.res));
+    this.route('GET', '/api/me/wiki-notices', (c) => sendMsg(c.res, 200, ListWikiNoticesResponseSchema, { entries: [] }));
     // Public pages (ADR-0096 §6): anonymous, no sockets.
     const pub = (h: (c: Ctx) => void): ((c: Ctx) => void) => (c) => {
       try {
@@ -10272,6 +10488,29 @@ class MockImpl {
         send(c.res, 200, f.bytes, f.meta.mime, { 'Cache-Control': 'no-store' });
       }),
     );
+    // Comments of a page (CBF-302, ADR-0189). Shapes as the server's; no event fan-out — the writer's client applies its own answer.
+    this.wikiRoute('GET', '/api/wiki/pages/:id/comments', (c, me) => {
+      const r = w().listComments(p0(c), me, q(c, 'resolved') !== 'all');
+      sendMsg(c.res, 200, ListWikiPageCommentsResponseSchema, { comments: r.comments, openThreads: r.openThreads });
+    });
+    this.wikiRoute('POST', '/api/wiki/pages/:id/comments', (c, me) => {
+      const b = parseBody(c, CreateWikiPageCommentRequestSchema);
+      sendMsg(c.res, 201, WikiPageCommentResponseSchema, { comment: w().addComment(p0(c), me, { body: b.body, parentId: b.parentId, anchor: b.anchor }) });
+    });
+    this.wikiRoute('PATCH', '/api/wiki/pages/:id/comments/:cid', (c, me) => {
+      const b = parseBody(c, UpdateWikiPageCommentRequestSchema);
+      sendMsg(c.res, 200, WikiPageCommentResponseSchema, { comment: w().updateComment(c.params[1] ?? '', me, { body: b.body }) });
+    });
+    this.wikiRoute('DELETE', '/api/wiki/pages/:id/comments/:cid', (c, me) => {
+      w().removeComment(c.params[1] ?? '', me);
+      c.res.writeHead(204).end();
+    });
+    this.wikiRoute('POST', '/api/wiki/pages/:id/comments/:cid/resolve', (c, me) => {
+      sendMsg(c.res, 200, WikiPageCommentResponseSchema, { comment: w().resolveComment(c.params[1] ?? '', me, true, () => false) });
+    });
+    this.wikiRoute('POST', '/api/wiki/pages/:id/comments/:cid/unresolve', (c, me) => {
+      sendMsg(c.res, 200, WikiPageCommentResponseSchema, { comment: w().resolveComment(c.params[1] ?? '', me, false, () => false) });
+    });
     this.wikiRoute('POST', '/api/wiki/pages/:id/files', async (c, me) => {
       const page = w().get(p0(c), me);
       w().canUpload(page.id, me);
@@ -10479,6 +10718,7 @@ class MockImpl {
       ownerOf: (w) => this.state.workspaces.get(w)?.ownerId ?? '',
       fanout: (pick) => this.fanout(pick),
       tick: () => tick(this.state),
+      wikiPage: (ws, id) => this.wiki.liveBits(ws, id),
     });
   }
 

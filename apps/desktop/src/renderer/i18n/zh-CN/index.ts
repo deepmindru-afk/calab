@@ -32,6 +32,7 @@ import { zhCanvas } from './canvas';
 import { zhCanvasBoard } from './canvasBoard';
 import { zhCanvasPhone } from './canvasPhone';
 import { zhCanvasComments } from './canvasComments';
+import { zhCNWikiComments } from './wikiComments';
 import { zhCanvasShare } from './canvasShare';
 import { zhBoards } from './boards';
 import { zhBoards2 } from './boards2';
@@ -120,6 +121,8 @@ export const zhCN: Dict = {
   ...zhCanvasBoard,
   ...zhCanvasPhone,
   ...zhCanvasComments,
+
+  ...zhCNWikiComments,
   ...zhCanvasShare,
   ...zhBoards,
   ...zhBoards2,
@@ -852,6 +855,9 @@ export const zhCN: Dict = {
   'main.webAppOpenLink': '在浏览器中打开链接',
   'main.webAppCopyLink': '复制链接地址',
   'main.webAppOpenPage': '在浏览器中打开页面',
+  'main.menuCopyImage': '复制图像',
+  'main.menuCopyAddress': '复制邮件地址',
+  'main.menuWriteTo': '写邮件',
   'main.checkoutTitle': '付款',
   'main.checkoutCancel': '取消',
 };

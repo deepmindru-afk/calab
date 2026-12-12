@@ -35,6 +35,7 @@ export const ruChat = {
   'contact.sharedMine': 'Вы поделились контактом с {bot}: {fields}',
   'contact.sharedOther': '{name} поделился(ась) контактом с {bot}: {fields}',
   'contact.preview': 'Контакт отправлен боту',
+  'rec.autoSkipped': 'Запись не началась: все слоты заняты',
   // feed
   'chat.today': 'Сегодня',
   'chat.yesterday': 'Вчера',
@@ -124,12 +125,16 @@ export const ruChat = {
   'chat.notifyFailed': 'Не удалось сохранить настройки уведомлений',
   // mentions
   'chat.mentionUnknown': 'неизвестный',
+  'chat.mentionRoleGone': 'удалённая роль',
+  'chat.mentionRole': 'Роль',
   'chat.mentionEveryone': 'Уведомить всех в комнате',
   'chat.mentionHere': 'Уведомить всех, кто в сети',
   'chat.mentionGuest': 'Гость',
   'chat.mentionOutsider': 'Нет доступа — откроем эту карточку',
   'chat.mentionOutsiderHint': 'Не видит эту доску: упоминание откроет ему эту карточку',
   'chat.mentionList': 'Упомянуть',
+  'chat.mentionParticipants': 'Участники задачи',
+  'chat.mentionOthers': 'Остальные',
   // mentions inbox (title bar)
   'chat.inboxLoadMore': 'Показать ещё',
   'chat.inboxUnread': 'Не прочитано',

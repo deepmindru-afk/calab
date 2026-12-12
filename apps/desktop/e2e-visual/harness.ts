@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { create } from '@bufbuild/protobuf';
 import { TimestampSchema } from '@bufbuild/protobuf/wkt';
-import { FileMetaSchema, TaskActivitySchema, TaskAssigneeSchema, TaskNoticeKind, TaskReleaseSchema } from '@calaba/protocol';
+import { FileMetaSchema, GitProvider, TaskActivitySchema, TaskAssigneeSchema, TaskGitLinkKind, TaskGitLinkSchema, TaskGitLinkState, TaskNoticeKind, TaskPriority, TaskReleaseSchema } from '@calaba/protocol';
 import AxeBuilder from '@axe-core/playwright';
 import { _electron as electron, expect, type ElectronApplication, type Locator, type Page } from '@playwright/test';
 import { IDS, startMockServer, type MockServer } from '../e2e-support/mock-server';
@@ -124,8 +124,18 @@ export async function settle(page: Page, keepPointer = false): Promise<void> {
   if (!keepPointer) await page.mouse.move(0, 0);
   await page.evaluate(async () => {
     await document.fonts.ready;
+    // Only images that started loading (currentSrc) and are on screen: a `loading=lazy` tile
+    // below the fold of a long description never starts by design — on WebKit it still reports
+    // the blob src in currentSrc, and waiting for its load would hang forever (a paragraph more
+    // in the text shifts the fold enough to expose one). Failed loads settle through 'error'.
+    const onScreen = (i: HTMLImageElement): boolean => {
+      const r = i.getBoundingClientRect();
+      return r.bottom >= 0 && r.top <= innerHeight;
+    };
     await Promise.all(
-      [...document.images].filter((i) => !i.complete).map((i) => new Promise((r) => i.addEventListener('load', r, { once: true }))),
+      [...document.images]
+        .filter((i) => !i.complete && i.currentSrc && (i.getAttribute('loading') !== 'lazy' || onScreen(i)))
+        .map((i) => new Promise((r) => { i.addEventListener('load', r, { once: true }); i.addEventListener('error', r, { once: true }); })),
     );
     await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
     // The virtualized feed measures rows and loads previews asynchronously: wait until every
@@ -378,6 +388,35 @@ export function seedAssigneeCounts(mock: MockServer): void {
 }
 
 /**
+ * CBF-277: CAL-3 gets two more subtasks — three in total, one done («1/3» on the card), one of
+ * them Вера's, so a filter by her keeps the parent through the subtask. Call after open(): it
+ * resets the mock; `afterTaskId` '' puts the new ones after the seed's CAL-5.
+ */
+export function seedSubtasks(mock: MockServer): void {
+  const cal3 = mock.boards.taskByKey('CAL-3');
+  if (!cal3) throw new Error('no CAL-3');
+  const board = [...mock.boards.boards.values()].find((r) => r.board.id === cal3.task.boardId);
+  const st = (name: string): string => board?.board.statuses.find((s) => s.name === name)?.id ?? '';
+  const sub = (title: string, statusId: string, userId?: string): void =>
+    void mock.boards.createTask(cal3.task.boardId, IDS.users.anna, {
+      title,
+      description: '',
+      statusId,
+      priority: TaskPriority.NONE,
+      assignees: userId ? [{ userId, isLead: true, note: '' }] : [],
+      labelIds: [],
+      startOn: '',
+      dueOn: '',
+      estimate: 0,
+      parentId: cal3.task.id,
+      milestoneId: '',
+      afterTaskId: '',
+    });
+  sub('Собрать логи колонок', st('Todo'), IDS.users.vera);
+  sub('Проверить на macOS', st('Готово'), IDS.users.boris);
+}
+
+/**
  * Releases (board task #101): CAL-1 and CAL-3 went out in prod «4929cf3» (CAL-3 then in stage «1288»
  * too), CAL-2 in prod «4a1b2c3» the day before; the rest in none. Written straight into the mock, after open().
  */
@@ -393,6 +432,52 @@ export function seedReleases(mock: MockServer): void {
   set('CAL-1', [rel('rel-prod-2', '4929cf3', 'prod', 2)]);
   set('CAL-2', [rel('rel-prod-1', '4a1b2c3', 'prod', 26)]);
   set('CAL-3', [rel('rel-stage-3', '1288', 'stage', 1), rel('rel-prod-2', '4929cf3', 'prod', 2)]);
+}
+
+/**
+ * The «PR / MR» block of CAL-2 with six pull requests (CBF-305) — two open, one draft, two
+ * merged, one closed, newest first as the webhook delivers them — so the block folds to three
+ * rows with «Ещё 3»; CAL-1 gets four (one of each kind) for «Ещё 1» and switching the task.
+ * Written straight into the mock, after open().
+ */
+export function seedTaskPrs(mock: MockServer): void {
+  const at = (h: number) => create(TimestampSchema, { seconds: BigInt(Math.floor(NOW.getTime() / 1000) - h * 3600) });
+  const pr = (id: string, ref: string, state: TaskGitLinkState, title: string, h: number, draft = false) =>
+    create(TaskGitLinkSchema, {
+      id,
+      taskId: '',
+      kind: TaskGitLinkKind.PR,
+      provider: GitProvider.GITHUB,
+      repo: 'calaba/app',
+      ref,
+      title,
+      url: `https://github.com/calaba/app/pull/${ref}`,
+      state,
+      author: 'octocat',
+      createdAt: at(h + 24),
+      updatedAt: at(h),
+      ...(draft ? { draft: true } : {}),
+    });
+  const set = (key: string, list: ReturnType<typeof pr>[]): void => {
+    const t = mock.boards.taskByKey(key);
+    if (!t) throw new Error(`no ${key}`);
+    t.task.gitLinks = list;
+    t.task.gitLinksCount = list.length;
+  };
+  set('CAL-2', [
+    pr('prs-c1', '61', TaskGitLinkState.CLOSED, 'Убрать дубль загрузки канваса', 9),
+    pr('prs-o2', '62', TaskGitLinkState.OPEN, 'Экспорт доски: второй формат', 7),
+    pr('prs-m2', '63', TaskGitLinkState.MERGED, 'Тёмная тема в настройках', 6),
+    pr('prs-o1', '64', TaskGitLinkState.OPEN, 'Карточки задач: счётчики связей', 5),
+    pr('prs-d1', '65', TaskGitLinkState.OPEN, 'Черновик: подписки на задачи', 4, true),
+    pr('prs-m1', '66', TaskGitLinkState.MERGED, 'Горячие клавиши доски', 2),
+  ]);
+  set('CAL-1', [
+    pr('prq-c1', '71', TaskGitLinkState.CLOSED, 'Лента: закрепы наверху', 10),
+    pr('prq-m1', '72', TaskGitLinkState.MERGED, 'Список: группировка по статусу', 8),
+    pr('prq-o1', '73', TaskGitLinkState.OPEN, 'Сайдбар: счётчики непрочитанного', 3),
+    pr('prq-d1', '74', TaskGitLinkState.OPEN, 'Черновик: поиск по связям', 1, true),
+  ]);
 }
 
 /**
@@ -446,7 +531,39 @@ export function seedStatusSpans(mock: MockServer): void {
 export function seedTaskFiles(mock: MockServer): void {
   const t = mock.boards.taskByKey('CAL-3');
   if (!t) throw new Error('no CAL-3');
-  t.task.description = Array.from({ length: 7 }, (_, i) => `Абзац ${i + 1}. Эхо появляется, когда собеседник говорит громче обычного: воспроизведите на двух машинах, приложите лог звонка и запись экрана, сравните с версией 4.2.`).join('\n\n');
+  // CBF-300: the rich markdown bots write — every block the read view draws (headings, lists,
+  // checkboxes, a GFM table, a quote, a code block, inline marks) over the long CBF-208 text.
+  t.task.description = [
+    'Воспроизводится на двух машинах: **собеседник слышит себя**, когда говорит громче обычного. Инлайн-метки: *курсив*, `echo_canceller: on` и ссылка https://example.com/docs/echo.',
+    '',
+    '## Что собрать',
+    '',
+    '### Замеры',
+    '- записать звонок с двух сторон;',
+    '- приложить **лог звонка** и запись экрана;',
+    '  - сравнить с версией 4.2.',
+    '',
+    '1. включить APM-режим;',
+    '2. повторить эхо на пиковой громкости.',
+    '',
+    '- [ ] лог звонка приложен;',
+    '- [x] запись экрана есть.',
+    '',
+    '## Матрица сборок',
+    '',
+    '| Сборка | Эхо | Задержка |',
+    '| --- | --- | --- |',
+    '| 4.41.0 | да | 120 мс |',
+    '| 4.40.2 | нет | 118 мс |',
+    '',
+    '> Из дефекта: «эхо появляется, когда собеседник говорит громче обычного» — воспроизвести на двух машинах и приложить оба лога.',
+    '',
+    '```',
+    'apm --trace webrtc',
+    '```',
+    '',
+    'Эхо появляется, когда собеседник говорит громче обычного: воспроизведите на двух машинах, приложите лог звонка и запись экрана, сравните с версией 4.2 — длинная строка, которая переносится по ширине колонки задачи.',
+  ].join('\n');
   const f = (id: string, name: string, mime: string, size: number, image = false) =>
     create(FileMetaSchema, { id, workspaceId: IDS.workspaces.main, name, mime, size: BigInt(size), ...(image ? { width: 720, height: 1280, thumbnailUrl: `/api/files/${id}/thumbnail` } : {}) });
   t.task.attachments = [
@@ -455,6 +572,25 @@ export function seedTaskFiles(mock: MockServer): void {
     f(IDS.files.portrait, 'IMG_2041.png', 'image/png', 1_048_576, true),
   ];
   t.task.attachmentCount = 3;
+}
+
+/**
+ * Document chips in CAL-3's description (CBF-295): a wiki page the reader sees, a restricted page
+ * of somebody else's («Закрытый документ») and a trashed one («Документ удалён»), as a first
+ * paragraph over the long CBF-208 text. Written straight into the mock before the task is opened.
+ */
+export function seedTaskDocs(mock: MockServer): void {
+  const t = mock.boards.taskByKey('CAL-3');
+  if (!t) throw new Error('no CAL-3');
+  const ws = IDS.workspaces.main;
+  const byTitle = (title: string) => [...mock.wiki.pages.values()].find((p) => p.title === title);
+  const handbook = byTitle('Справочник команды');
+  const old = byTitle('Старый регламент');
+  if (!handbook || !old) throw new Error('no wiki seed');
+  // Restricted and owned by Борис, not shared with the logged-in owner: existence only.
+  const closed = mock.wiki.put({ workspaceId: ws, title: 'Личные заметки Бориса', icon: '🔒', ownerId: IDS.users.boris, restricted: true }, 'Не для чужих глаз.');
+  const link = (id: string): string => `[/wiki/${id}](/wiki/${id})`;
+  t.task.description = [`Документы: ${link(handbook.id)} и ${link(closed.id)}, плюс удалённый ${link(old.id)}.`, t.task.description].join('\n\n');
 }
 
 /**
@@ -548,8 +684,10 @@ export function seedRichComments(mock: MockServer): void {
 /**
  * Board #117: every visible control of a toolbar (buttons, fields, segmented controls) is one
  * height - `--control-h-bar` - within 0.5 px, and sits centred on the toolbar's midline.
+ * `skip`: testids of full-height controls that are not toolbar plates (the board title row's
+ * object tabs, CBF-263 — their hit target spans the bar, their text sits on the midline).
  */
-export async function expectToolbarHeights(bar: Locator, name: string): Promise<void> {
+export async function expectToolbarHeights(bar: Locator, name: string, skip: string[] = []): Promise<void> {
   const rows = await bar.evaluate((root) => {
     const rb = root.getBoundingClientRect();
     const out: Array<{ what: string; h: number; mid: number }> = [];
@@ -562,9 +700,10 @@ export async function expectToolbarHeights(bar: Locator, name: string): Promise<
     });
     return out;
   });
-  expect(rows.length, `${name}: controls found`).toBeGreaterThan(2);
-  const target = rows.find((r) => r.what === 'new-task')?.h ?? rows[0]?.h ?? 0;
-  for (const r of rows) {
+  const kept = rows.filter((r) => !skip.includes(r.what));
+  expect(kept.length, `${name}: controls found`).toBeGreaterThan(2);
+  const target = kept.find((r) => r.what === 'new-task')?.h ?? kept[0]?.h ?? 0;
+  for (const r of kept) {
     expect(Math.abs(r.h - target), `${name}: ${r.what} is ${r.h}px, expected ${target}px`).toBeLessThanOrEqual(0.5);
     expect(Math.abs(r.mid), `${name}: ${r.what} is off the bar's midline by ${r.mid}px`).toBeLessThanOrEqual(1);
   }

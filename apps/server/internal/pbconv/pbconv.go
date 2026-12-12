@@ -324,6 +324,8 @@ func Session(s sqlc.Session, current uuid.UUID) *v1.Session {
 		ExpiresAt:  ts(s.ExpiresAt),
 		Current:    s.ID == current,
 		Authority:  SessionAuthority(s),
+		// ADR-0181 addendum: the `conversations` scope of an MCP connection.
+		McpConversations: s.McpConversations && s.Scope != nil && *s.Scope == "mcp",
 	}
 }
 
@@ -650,7 +652,7 @@ func OverrideTargets(rows []sqlc.RoomPermission) []perm.OverrideTarget {
 }
 
 // Room builds the wire room with effective media settings and its overrides. env: the recording
-// environment of the room's workspace (crr.EnvOf): Room.recording_mode is crr.Mode.
+// environment of the room's workspace (crr.Policy.EnvOf): Room.recording_mode is crr.Mode.
 func Room(r sqlc.Room, defaults *v1.RoomMediaSettings, overrides []sqlc.RoomPermission, env crr.Env) *v1.Room {
 	ovs := make([]*v1.RoomPermissionOverride, len(overrides))
 	for i, p := range overrides {
@@ -848,6 +850,7 @@ func WorkspaceNotificationSettings(s sqlc.WorkspaceNotificationSetting) *v1.Work
 		WorkspaceId: s.WorkspaceID.String(), MutedUntil: tsp(s.MutedUntil),
 		Level:     notifications.LevelFromDB(s.Level, v1.NotificationLevel_NOTIFICATION_LEVEL_MENTIONS),
 		TaskLevel: notifications.LevelFromDB(s.TaskLevel, v1.NotificationLevel_NOTIFICATION_LEVEL_ALL),
+		WikiLevel: notifications.LevelFromDB(s.WikiLevel, v1.NotificationLevel_NOTIFICATION_LEVEL_ALL),
 	}
 }
 

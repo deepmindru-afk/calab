@@ -27,6 +27,7 @@ import { keepsCardWithoutPreview } from '../../lib/ownBoardLink';
 import { linkOrigins } from '../../services/links';
 import { useUi } from '../../stores/ui';
 import { memberName, useFormerInfo, useResolveUnknown, useWorkspaces } from '../../stores/workspaces';
+import { roleColorCss, rolesOfMember } from '../../lib/roles';
 import { useChatView } from './chatView';
 import { selState, useChatSelect } from './chatSelect';
 import { ReactionTip } from './ReactionTip';
@@ -43,13 +44,14 @@ import { MessageMenu } from './MessageMenu';
 import { MemberContextMenu } from '../people/MemberContextMenu';
 import { openProfile } from '../people/actions';
 import { ProfileTarget } from '../../components/ProfileTarget';
-import { automationCardOf, birthdayCardOf, recordingCardOf, roomIconCardOf, systemPreview } from '../../lib/recording';
+import { automationCardOf, autorecordSkippedCardOf, birthdayCardOf, recordingCardOf, roomIconCardOf, systemPreview } from '../../lib/recording';
 import { AutomationCardView } from '../boards/AutomationCard';
 import { RecordingCardView } from './RecordingCard';
 import { BirthdayCardView } from './BirthdayCard';
 import { AchievementCardView } from './AchievementCard';
 import { RoomIconLine } from './RoomIconLine';
 import { ContactSharedLine } from './ContactSharedLine';
+import { AutorecordSkippedLine } from './AutorecordSkippedLine';
 import { contactSharedCardOf } from '../../lib/contactRequest';
 import { achievementCardOf } from '../../lib/achievements';
 import { CallLogRow } from '../call/CallBits';
@@ -75,8 +77,40 @@ const IMAGE_MAX_H = 460;
 /** A tall photo is at most this share of the screen high (on a phone 460 px is most of it). */
 const IMAGE_MAX_VH = 60;
 
-/** Mention chip in a message: my mentions (me, @everyone, @here) on a warm tint, others accent. */
+/** Mention chip in a message: my mentions (me, @everyone, @here, a role I hold) on a warm tint, others accent. */
 export function MentionChip({ workspaceId, v, own }: { workspaceId: string; v: string; own: boolean }): ReactNode {
+  if (v.startsWith('&')) return <RoleMentionChip workspaceId={workspaceId} roleId={v.slice(1)} own={own} />;
+  return <UserMentionChip workspaceId={workspaceId} v={v} own={own} />;
+}
+
+/**
+ * A role mention (ADR-0188): `@<role name>` with a dot of the role's colour (docs/08 «Роли»: the
+ * colour is carried by a mark, the text keeps the chip's contrast). Warm when I hold the role; a
+ * renamed role reads by its new name, a deleted one as «@удалённая роль» on a neutral fill.
+ */
+function RoleMentionChip({ workspaceId, roleId, own }: { workspaceId: string; roleId: string; own: boolean }): ReactNode {
+  const me = useSession((s) => s.me?.user?.id ?? '');
+  const label = useMentionLabel(workspaceId, `&${roleId}`);
+  const color = useWorkspaces((s) => s.byId[workspaceId]?.roles.find((r) => r.id === roleId)?.color);
+  const held = useWorkspaces((s) => {
+    const ws = s.byId[workspaceId];
+    const m = ws?.members[me];
+    return !!ws && !!m && rolesOfMember(ws.roles, m).some((r) => r.id === roleId);
+  });
+  const gone = color === undefined;
+  const mine = !own && held;
+  return (
+    <span
+      className={cx('rounded-[4px] px-0.5 font-medium', mine ? 'bg-warn/25 text-fg' : gone ? 'bg-[var(--color-fill)] text-muted' : 'bg-accent/15 text-accent-text')}
+      data-mention={`&${roleId}`}
+    >
+      {color ? <span className="mr-0.5 inline-block size-2 rounded-full align-[1px]" style={{ background: roleColorCss(color) }} aria-hidden /> : null}
+      {label}
+    </span>
+  );
+}
+
+function UserMentionChip({ workspaceId, v, own }: { workspaceId: string; v: string; own: boolean }): ReactNode {
   const me = useSession((s) => s.me?.user?.id ?? '');
   const label = useMentionLabel(workspaceId, v);
   const special = v === 'everyone' || v === 'here';
@@ -307,8 +341,10 @@ export const SystemRow = memo(function SystemRow({ c, meta, workspaceId, perms, 
   const icon = roomIconCardOf(c.msg);
   // A contact shared with a bot (ADR-0100): a centred service line in the DM.
   const contact = contactSharedCardOf(c.msg);
+  // The autorecord found no free slot (ADR-0181 §2): a centred service line in the room.
+  const skipped = autorecordSkippedCardOf(c.msg);
   return (
-    <div className={cx('px-4', meta.day || meta.isNew || card || bday || ach || call || auto || icon || contact ? 'pt-2' : '')} data-message-id={c.key} data-day-start={meta.day ? '1' : undefined}>
+    <div className={cx('px-4', meta.day || meta.isNew || card || bday || ach || call || auto || icon || contact || skipped ? 'pt-2' : '')} data-message-id={c.key} data-day-start={meta.day ? '1' : undefined}>
       {meta.day ? <DatePill date={toDate(c.msg.createdAt)} /> : null}
       {meta.isNew ? <NewMessagesPill /> : null}
       {card ? (
@@ -341,6 +377,10 @@ export const SystemRow = memo(function SystemRow({ c, meta, workspaceId, perms, 
       ) : contact ? (
         <div className={cx('rounded-[var(--radius-card)]', highlighted && 'row-highlight')}>
           <ContactSharedLine card={contact} authorId={c.msg.authorId} workspaceId={workspaceId} />
+        </div>
+      ) : skipped ? (
+        <div className={cx('rounded-[var(--radius-card)]', highlighted && 'row-highlight')}>
+          <AutorecordSkippedLine />
         </div>
       ) : (
         <div className="h-px" aria-hidden />

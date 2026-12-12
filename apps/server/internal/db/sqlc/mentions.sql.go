@@ -108,6 +108,24 @@ func (q *Queries) GetWorkspaceTaskLevel(ctx context.Context, arg GetWorkspaceTas
 	return column_1, err
 }
 
+const getWorkspaceWikiLevel = `-- name: GetWorkspaceWikiLevel :one
+SELECT coalesce((SELECT s.wiki_level FROM workspace_notification_settings s
+    WHERE s.user_id = $1 AND s.workspace_id = $2), 'all')::text
+`
+
+type GetWorkspaceWikiLevelParams struct {
+	UserID      uuid.UUID
+	WorkspaceID uuid.UUID
+}
+
+// The stored «Вики» level of the user in the workspace ('all' without a row, CBF-303).
+func (q *Queries) GetWorkspaceWikiLevel(ctx context.Context, arg GetWorkspaceWikiLevelParams) (string, error) {
+	row := q.db.QueryRow(ctx, getWorkspaceWikiLevel, arg.UserID, arg.WorkspaceID)
+	var column_1 string
+	err := row.Scan(&column_1)
+	return column_1, err
+}
+
 const insertEveryoneMention = `-- name: InsertEveryoneMention :exec
 INSERT INTO message_everyone_mentions (message_id, room_id) VALUES ($1, $2)
 ON CONFLICT DO NOTHING
@@ -234,6 +252,57 @@ func (q *Queries) ListMentions(ctx context.Context, arg ListMentionsParams) ([]M
 	return items, nil
 }
 
+const listRoleMentionHolders = `-- name: ListRoleMentionHolders :many
+SELECT DISTINCT x.user_id::uuid AS user_id
+FROM member_roles x
+JOIN workspace_roles wr ON wr.id = x.role_id AND wr.workspace_id = x.workspace_id
+WHERE x.workspace_id = $1::uuid
+  AND x.role_id = ANY($2::uuid[])
+  AND ((wr.mentionable AND wr.builtin IS DISTINCT FROM 'member') OR $3::boolean)
+  AND x.user_id <> $4::uuid
+ORDER BY 1
+LIMIT $5
+`
+
+type ListRoleMentionHoldersParams struct {
+	WorkspaceID uuid.UUID
+	RoleIds     []uuid.UUID
+	AnyRole     bool
+	AuthorID    uuid.UUID
+	Lim         int32
+}
+
+// Role mentions (ADR-0188): the distinct holders of the given roles of this workspace that are
+// mentionable (any of them with any_role: the author has MENTION_EVERYONE in the room), but the
+// author; lowest ids first, at most lim. member_roles_role_idx (workspace_id, role_id).
+// The built-in member role is held by every non-guest member: its flag never opens it, a mention
+// of it is @everyone and needs the same right.
+func (q *Queries) ListRoleMentionHolders(ctx context.Context, arg ListRoleMentionHoldersParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, listRoleMentionHolders,
+		arg.WorkspaceID,
+		arg.RoleIds,
+		arg.AnyRole,
+		arg.AuthorID,
+		arg.Lim,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var user_id uuid.UUID
+		if err := rows.Scan(&user_id); err != nil {
+			return nil, err
+		}
+		items = append(items, user_id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const listRoomNotificationSettings = `-- name: ListRoomNotificationSettings :many
 SELECT s.user_id, s.room_id, s.level, s.muted_until FROM room_notification_settings s
 WHERE s.user_id = $1::uuid AND s.room_id = ANY($2::uuid[])
@@ -271,7 +340,7 @@ func (q *Queries) ListRoomNotificationSettings(ctx context.Context, arg ListRoom
 }
 
 const listWorkspaceNotificationSettings = `-- name: ListWorkspaceNotificationSettings :many
-SELECT s.user_id, s.workspace_id, s.level, s.muted_until, s.task_level FROM workspace_notification_settings s
+SELECT s.user_id, s.workspace_id, s.level, s.muted_until, s.task_level, s.wiki_level FROM workspace_notification_settings s
 JOIN workspace_members m ON m.workspace_id = s.workspace_id AND m.user_id = s.user_id
 WHERE s.user_id = $1
 `
@@ -292,6 +361,7 @@ func (q *Queries) ListWorkspaceNotificationSettings(ctx context.Context, userID 
 			&i.Level,
 			&i.MutedUntil,
 			&i.TaskLevel,
+			&i.WikiLevel,
 		); err != nil {
 			return nil, err
 		}
@@ -335,10 +405,10 @@ func (q *Queries) UpsertRoomNotificationSettings(ctx context.Context, arg Upsert
 }
 
 const upsertWorkspaceNotificationSettings = `-- name: UpsertWorkspaceNotificationSettings :one
-INSERT INTO workspace_notification_settings (user_id, workspace_id, level, muted_until, task_level)
-VALUES ($1, $2, $3, $4, $5)
-ON CONFLICT (user_id, workspace_id) DO UPDATE SET level = EXCLUDED.level, muted_until = EXCLUDED.muted_until, task_level = EXCLUDED.task_level
-RETURNING user_id, workspace_id, level, muted_until, task_level
+INSERT INTO workspace_notification_settings (user_id, workspace_id, level, muted_until, task_level, wiki_level)
+VALUES ($1, $2, $3, $4, $5, $6)
+ON CONFLICT (user_id, workspace_id) DO UPDATE SET level = EXCLUDED.level, muted_until = EXCLUDED.muted_until, task_level = EXCLUDED.task_level, wiki_level = EXCLUDED.wiki_level
+RETURNING user_id, workspace_id, level, muted_until, task_level, wiki_level
 `
 
 type UpsertWorkspaceNotificationSettingsParams struct {
@@ -347,6 +417,7 @@ type UpsertWorkspaceNotificationSettingsParams struct {
 	Level       string
 	MutedUntil  *time.Time
 	TaskLevel   string
+	WikiLevel   string
 }
 
 func (q *Queries) UpsertWorkspaceNotificationSettings(ctx context.Context, arg UpsertWorkspaceNotificationSettingsParams) (WorkspaceNotificationSetting, error) {
@@ -356,6 +427,7 @@ func (q *Queries) UpsertWorkspaceNotificationSettings(ctx context.Context, arg U
 		arg.Level,
 		arg.MutedUntil,
 		arg.TaskLevel,
+		arg.WikiLevel,
 	)
 	var i WorkspaceNotificationSetting
 	err := row.Scan(
@@ -364,6 +436,7 @@ func (q *Queries) UpsertWorkspaceNotificationSettings(ctx context.Context, arg U
 		&i.Level,
 		&i.MutedUntil,
 		&i.TaskLevel,
+		&i.WikiLevel,
 	)
 	return i, err
 }

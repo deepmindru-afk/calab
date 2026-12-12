@@ -31,6 +31,8 @@ export const ruRecording = {
   'rec.stop.planInactive': 'Запись остановлена: тариф пространства не активен',
   'rec.stop.egress': 'Запись остановлена: звонок завершился',
   'rec.stop.lost': 'Запись прервалась: сервер записи перестал отвечать',
+  'rec.stop.alone': 'Автозапись остановлена: в звонке 10 минут был один человек',
+  'rec.stop.autoOff': 'Автозапись остановлена: её выключили в настройках комнаты',
   'rec.stop.other': 'Запись остановлена',
   // chat card
   'rec.card.title': 'Встреча записана',
@@ -66,6 +68,14 @@ export const ruRecording = {
   'rec.retry.fileGone': 'Файл записи уже удалён с сервера — отправить снова нельзя',
   'rec.retry.alreadyUploaded': 'Запись уже в GPTunneL — нажмите «Проверить снова»',
   'rec.retry.changed': 'Состояние записи уже изменилось',
+  // download and re-run of the result (CBF-280)
+  'rec.card.download': 'Скачать аудиозапись',
+  'rec.card.retranscribe': 'Перезапустить расшифровку',
+  'rec.retranscribe.title': 'Перезапустить расшифровку и саммари?',
+  'rec.retranscribe.text': 'Запись снова уйдёт в GPTunneL: транскрипт и саммари пересчитают и заменят текущие, как только новые будут готовы. Распознавание оплачивается как новая запись.',
+  'rec.retranscribe.confirm': 'Перезапустить',
+  'rec.retranscribe.busy': 'Запись ещё обрабатывается или её состояние уже изменилось',
+  'rec.retranscribe.failed': 'Не удалось перезапустить расшифровку',
   // meeting result (docs/09 #47) and deletion (#50)
   'rec.card.fetching': 'Готово — забираем саммари и запись…',
   'rec.card.deleted': 'Запись встречи удалена',

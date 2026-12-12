@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -31,6 +32,7 @@ import (
 	v1 "github.com/calaba/calaba/server/gen/calaba/v1"
 	"github.com/calaba/calaba/server/internal/auth"
 	"github.com/calaba/calaba/server/internal/buildinfo"
+	"github.com/calaba/calaba/server/internal/crr"
 	"github.com/calaba/calaba/server/internal/db"
 	"github.com/calaba/calaba/server/internal/db/sqlc"
 	"github.com/calaba/calaba/server/internal/events"
@@ -83,10 +85,18 @@ type Service struct {
 	wake   chan struct{}
 	token  string       // this instance's worker lock token
 	phone  *PhoneConfig // phone call recording (ADR-0131, SetPhone); nil = off
+	// autoMu / autoBusy / autoWG: the autostarts running in this process (auto.go); autoBusy
+	// maps a room to «run once more» (a request came while its start was running).
+	autoMu   sync.Mutex
+	autoBusy map[uuid.UUID]bool
+	autoWG   sync.WaitGroup
 	// journal: the call journal hears of a phone recording's progress (ADR-0137; SetJournal).
 	journal JournalSink
 	// namesOff: RECORDING_SPEAKER_NAMES=off (SetSpeakerNames) — transcripts keep speaker numbers.
 	namesOff atomic.Bool
+	// meetingSpeech: CRR_MEETING_SPEECH (SetMeetingSpeech) — off, shadow or on: whether the
+	// recorder's speech times name the speakers (ADR-0181 addendum 2026-12-08).
+	meetingSpeech atomic.Value
 
 	// Tunables (tests shorten them).
 	Tick         time.Duration // worker loop period
@@ -94,6 +104,7 @@ type Service struct {
 	Lease        time.Duration // a claimed job is not picked again for this long
 	MaxDuration  time.Duration // auto-stop: 2 min under GPTunneL's 4 h, the stop takes a few seconds
 	EmptyTimeout time.Duration // auto-stop when nobody is in the call (2 min)
+	AloneTimeout time.Duration // auto-stop of an autorecord when one person is alone in the call (10 min, ADR-0181 §2)
 	UploadFor    time.Duration // give up retrying an upload after this (24 h)
 	PollFor      time.Duration // give up polling GPTunneL after this (2 h)
 	PollMin      time.Duration // first status poll after the upload, and the shortest interval (20 s)
@@ -115,6 +126,9 @@ type Service struct {
 	// amendment 1): its recordings stop (Maintain, StopWorkspace). nil = never. An unreadable
 	// plan keeps recording: the start route is closed by the identity gate anyway.
 	PlanInactive func(ctx context.Context, workspace uuid.UUID) bool
+	// CRR is the deployment's side of the recording rule (CRR_ENABLED, CRR_WORKSPACES) the
+	// meeting autorecord reads (ADR-0181 §2, §10); nil = no autorecord.
+	CRR *crr.Policy
 }
 
 // StopPlanInactive stops the running recordings of a workspace that just entered the restricted
@@ -138,6 +152,15 @@ func (s *Service) StopPlanInactive(ctx context.Context, workspace uuid.UUID) {
 // StopPlanInactive is RoomRecording.stop_reason of a recording stopped by the restricted mode.
 const StopPlanInactive = "plan_inactive"
 
+// StopAlone is RoomRecording.stop_reason of a meeting autorecord stopped because one person was
+// alone in the call for AloneTimeout (ADR-0181 §2).
+const StopAlone = "alone"
+
+// StopAutoOff is RoomRecording.stop_reason of a meeting autorecord stopped because the room's
+// «Записывать встречу» was switched off (or the deployment switch went off) during the call
+// (ADR-0181 §2; mode A stops at once as well, §6.5).
+const StopAutoOff = "autorecord_off"
+
 // New creates the service. eg nil = recording unavailable (start answers 503).
 func New(cfg Config, d *db.DB, r rueidis.Client, eg rtc.Egress, gpt *gptunnel.Client, ev events.Publisher) *Service {
 	if cfg.MaxConcurrent < 1 {
@@ -156,7 +179,7 @@ func New(cfg Config, d *db.DB, r rueidis.Client, eg rtc.Egress, gpt *gptunnel.Cl
 		wake:   make(chan struct{}, 1),
 		token:  uuid.NewString(),
 		Tick:   5 * time.Second, LockTTL: 30 * time.Second, Lease: 15 * time.Minute,
-		MaxDuration: gptunnel.MaxDuration - 2*time.Minute, EmptyTimeout: 2 * time.Minute,
+		MaxDuration: gptunnel.MaxDuration - 2*time.Minute, EmptyTimeout: 2 * time.Minute, AloneTimeout: autoAlone,
 		UploadFor: 24 * time.Hour, PollFor: 2 * time.Hour, PollMin: 20 * time.Second, KeepFiles: 7 * 24 * time.Hour,
 		SpeakersAfterStop: 75 * time.Second,
 		KeepAudio:         30 * 24 * time.Hour, ResultBackoff: defaultResultBackoff, StorageWait: 30 * time.Minute,
@@ -174,6 +197,7 @@ func (s *Service) Routes(mux httpx.Router, wrap func(http.Handler) http.Handler)
 	mux.Handle("POST /api/rooms/{id}/recording/stop", wrap(httpx.HandlerFunc(s.stop)))
 	mux.Handle("POST /api/rooms/{id}/recordings/{rid}/recheck", wrap(httpx.HandlerFunc(s.recheck)))
 	mux.Handle("POST /api/rooms/{id}/recordings/{rid}/reupload", wrap(httpx.HandlerFunc(s.reupload)))
+	mux.Handle("POST /api/rooms/{id}/recordings/{rid}/retranscribe", wrap(httpx.HandlerFunc(s.retranscribe)))
 	mux.Handle("GET /api/rooms/{id}/recordings/{rid}/transcript", wrap(httpx.HandlerFunc(s.transcript)))
 	mux.Handle("DELETE /api/rooms/{id}/recordings/{rid}", wrap(httpx.HandlerFunc(s.remove)))
 }
@@ -491,7 +515,7 @@ func (s *Service) begin(ctx context.Context, room sqlc.Room, wsID uuid.UUID, by 
 			return errLimit.WithDetails("", uint64(n), uint64(s.cfg.MaxConcurrent)) //nolint:gosec // small non-negative counts
 		}
 		rec, err = q.InsertRecording(ctx, sqlc.InsertRecordingParams{
-			ID: id, WorkspaceID: wsID, RoomID: room.ID, StartedBy: by, File: recordingFile(wsID, id),
+			ID: id, WorkspaceID: wsID, RoomID: room.ID, StartedBy: by, Auto: by == nil, File: recordingFile(wsID, id),
 		})
 		if db.UniqueViolation(err) != "" {
 			return errAlready

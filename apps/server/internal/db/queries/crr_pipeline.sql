@@ -5,13 +5,14 @@
 -- ---- Agents and leases (§4) ----
 
 -- name: CrrUpsertAgent :exec
-INSERT INTO crr_agents (agent_id, last_seen, rooms, capacity)
-VALUES (sqlc.arg('agent_id'), now(), sqlc.arg('rooms'), sqlc.arg('capacity'))
-ON CONFLICT (agent_id) DO UPDATE SET last_seen = now(), rooms = EXCLUDED.rooms, capacity = EXCLUDED.capacity;
+INSERT INTO crr_agents (agent_id, last_seen, rooms, capacity, no_audio)
+VALUES (sqlc.arg('agent_id'), now(), sqlc.arg('rooms'), sqlc.arg('capacity'), sqlc.arg('no_audio'))
+ON CONFLICT (agent_id) DO UPDATE SET last_seen = now(), rooms = EXCLUDED.rooms, capacity = EXCLUDED.capacity,
+    no_audio = EXCLUDED.no_audio;
 
 -- name: CrrLiveAgents :many
 -- Agents seen within ttl seconds with their live leases, least loaded first.
-SELECT a.agent_id, a.capacity,
+SELECT a.agent_id, a.capacity, a.no_audio,
     (SELECT count(*) FROM crr_room_leases l WHERE l.agent_id = a.agent_id AND l.lease_until > now())::integer AS leased
 FROM crr_agents a
 WHERE a.last_seen > now() - make_interval(secs => sqlc.arg('ttl_seconds')::float8)
@@ -29,7 +30,7 @@ WHERE l.room_id = r.room_id AND l.generation = r.generation AND l.agent_id = sql
 RETURNING l.room_id;
 
 -- name: CrrLiveLeases :many
-SELECT room_id, agent_id::text AS agent_id, generation FROM crr_room_leases
+SELECT room_id, agent_id::text AS agent_id, generation, audio FROM crr_room_leases
 WHERE agent_id IS NOT NULL AND lease_until > now();
 
 -- name: CrrHeldLeases :many
@@ -38,18 +39,24 @@ SELECT room_id FROM crr_room_leases WHERE agent_id IS NOT NULL;
 
 -- name: CrrAssignLease :one
 -- Gives a room to an agent unless another agent holds a live lease; the generation grows (the
--- fencing token). No row: the room is taken.
-INSERT INTO crr_room_leases AS l (room_id, agent_id, generation, lease_until, off_at, updated_at)
-VALUES (sqlc.arg('room_id'), sqlc.arg('agent_id')::text, 1, now() + make_interval(secs => sqlc.arg('ttl_seconds')::float8), NULL, now())
+-- fencing token). audio: the generation records phrases (mode A); false = speech times only (a
+-- meeting recording, ADR-0181 addendum 2026-12-08); audio_from: the first generation since which
+-- audio has not changed — the intake takes no tail of an older one (a meeting's generation must
+-- not pass as mode A's once the room is in mode A again). No row: the room is taken.
+INSERT INTO crr_room_leases AS l (room_id, agent_id, generation, lease_until, off_at, updated_at, audio, audio_from)
+VALUES (sqlc.arg('room_id'), sqlc.arg('agent_id')::text, 1, now() + make_interval(secs => sqlc.arg('ttl_seconds')::float8), NULL, now(),
+    sqlc.arg('audio')::boolean, 1)
 ON CONFLICT (room_id) DO UPDATE SET agent_id = EXCLUDED.agent_id, generation = l.generation + 1,
-    lease_until = EXCLUDED.lease_until, off_at = NULL, updated_at = now()
+    lease_until = EXCLUDED.lease_until, off_at = NULL, updated_at = now(), audio = EXCLUDED.audio,
+    audio_from = CASE WHEN l.audio = EXCLUDED.audio THEN l.audio_from ELSE l.generation + 1 END
 WHERE l.agent_id IS NULL OR l.lease_until IS NULL OR l.lease_until <= now()
 RETURNING generation;
 
 -- name: CrrRevokeLease :one
--- Recording of the room is switched off (the room's setting, the workspace key, the kill switch):
--- off_at = now, the generation grows, the agent loses the room. Returns the agent and generation
--- it had. No row: nobody held it.
+-- Recording of the room is switched off (the room's setting, the workspace key, the kill switch),
+-- or changes between phrases and speech times only: off_at = now, the generation grows, the agent
+-- loses the room; audio stays that of the revoked generation (its tails are judged by it). Returns
+-- the agent and generation it had. No row: nobody held it.
 WITH old AS (
     SELECT o.room_id AS old_room, o.agent_id AS old_agent, o.generation AS old_generation FROM crr_room_leases o
     WHERE o.room_id = sqlc.arg('room_id') AND o.agent_id IS NOT NULL
@@ -70,6 +77,16 @@ WHERE room_id = sqlc.arg('room_id') AND agent_id = sqlc.arg('agent_id')::text AN
 -- same legal decision, ADR-0181 §3.2).
 SELECT coalesce((SELECT record_inbound OR record_outbound FROM sip_accounts WHERE workspace_id = $1), false)::boolean AS on;
 
+-- name: CrrRecordingRooms :many
+-- The rooms with a recording of ADR-0025 in progress (manual or the meeting autorecord) in the
+-- given workspaces: the recorder reports their speech times (ADR-0181 addendum 2026-12-08).
+SELECT workspace_id, room_id FROM room_recordings
+WHERE status = 'recording' AND deleted_at IS NULL AND workspace_id = ANY (sqlc.arg('workspace_ids')::uuid[]);
+
+-- name: CrrRoomRecording :one
+-- A recording of the room is in progress.
+SELECT EXISTS (SELECT 1 FROM room_recordings WHERE room_id = $1 AND status = 'recording' AND deleted_at IS NULL)::boolean AS recording;
+
 -- name: CrrKeyedWorkspaces :many
 -- Which of the given workspaces have the key of continuous recording on: the sweeper reads the
 -- voice of these only, so a pass costs by the workspaces that record, not by all with a call.
@@ -87,6 +104,11 @@ SELECT * FROM crr_room_leases WHERE room_id = $1;
 -- name: CrrLockRoom :exec
 -- Serializes the intake of one room's phrases (conversation choice).
 SELECT pg_advisory_xact_lock(hashtextextended(sqlc.arg('room_id')::uuid::text, 81));
+
+-- name: CrrLockQuota :exec
+-- The workspace's quota row, locked before any conversation row an intake writes: the order of
+-- Reserve (quota) then the attach (conversation), of retention and of uploads.
+SELECT 1 FROM workspaces WHERE id = $1 FOR NO KEY UPDATE;
 
 -- name: CrrPhraseExists :one
 SELECT EXISTS (SELECT 1 FROM crr_phrases WHERE id = sqlc.arg('id') AND started_at = sqlc.arg('started_at')) AS found;
@@ -165,10 +187,24 @@ LIMIT sqlc.arg('lim');
 SELECT * FROM crr_phrases WHERE conversation_id = $1 ORDER BY started_at, id;
 
 -- name: CrrSetTranscript :exec
--- The transcript is assembled; next: summarizing (next_at = now) or done (no summary).
-UPDATE crr_conversations SET transcript_text = sqlc.arg('transcript_text'), status = sqlc.arg('status')::text,
+-- The transcript is assembled; next: summarizing (next_at = now) or done (no summary). Its chunks
+-- are cut again (a late phrase re-assembles it: ADR-0186 §1). speech_ms is counted again without
+-- the phrases recognized as empty (silence the recorder took for speech).
+UPDATE crr_conversations SET transcript_text = sqlc.arg('transcript_text'), status = sqlc.arg('status')::text, chunked_at = NULL,
+    speech_ms = sqlc.arg('speech_ms')::bigint,
     attempts = 0, next_at = CASE WHEN sqlc.arg('status')::text = 'summarizing' THEN now() END
 WHERE id = sqlc.arg('id') AND status = 'transcribing';
+
+-- name: CrrDropEmptyConversation :execrows
+-- A recognized conversation without a word (every phrase empty, or its audio gone before
+-- recognition; none failed) is nobody's: marked deleted like a person's deletion (every read of
+-- the archive filters deleted_at), its rows and audio go right after. The caller holds the room's
+-- intake lock (CrrLockRoom), so a phrase being attached is either in (pending: not dropped) or
+-- goes to a new conversation.
+UPDATE crr_conversations c SET deleted_at = now(), status = 'done', ended_at = coalesce(c.ended_at, c.last_speech_at)
+WHERE c.id = sqlc.arg('id') AND c.status = 'transcribing' AND c.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM crr_phrases p WHERE p.conversation_id = c.id
+                  AND (p.asr_status NOT IN ('done', 'skipped') OR btrim(coalesce(p.text, '')) <> ''));
 
 -- name: CrrClaimSummaries :many
 -- Summary jobs due, leased for lease_seconds (a crashed replica's job comes back after it).
@@ -295,10 +331,13 @@ SELECT p.id, p.started_at, p.workspace_id, p.conversation_id, p.blob_key::text A
 FROM crr_phrases p
 WHERE p.conversation_id = ANY (sqlc.arg('ids')::uuid[]) AND p.blob_key IS NOT NULL;
 
--- name: CrrForgetAudio :exec
+-- name: CrrForgetAudio :many
+-- Only the keys still set are forgotten and returned: two passes over the same phrases (the purge
+-- of a deleted room and the retention pass) give their bytes back to the quota once.
 UPDATE crr_phrases p SET blob_key = NULL
 FROM (SELECT unnest(sqlc.arg('ids')::uuid[]) AS id, unnest(sqlc.arg('starts')::timestamptz[]) AS started_at) x
-WHERE p.id = x.id AND p.started_at = x.started_at;
+WHERE p.id = x.id AND p.started_at = x.started_at AND p.blob_key IS NOT NULL
+RETURNING p.workspace_id, p.bytes;
 
 -- name: CrrMarkAudioDeleted :exec
 UPDATE crr_conversations c SET audio_deleted_at = now()
@@ -319,3 +358,9 @@ LIMIT sqlc.arg('lim');
 -- store with nothing pointing at it.
 DELETE FROM crr_conversations c WHERE c.id = ANY (sqlc.arg('ids')::uuid[])
   AND NOT EXISTS (SELECT 1 FROM crr_phrases p WHERE p.conversation_id = c.id AND p.blob_key IS NOT NULL);
+
+-- name: CrrConversationsToChunk :many
+-- The chunk pass's batch (ADR-0186 §1): assembled, not cut yet, not deleted, in the RAG workspaces.
+SELECT id FROM crr_conversations
+WHERE workspace_id = ANY (sqlc.arg('workspace_ids')::uuid[]) AND chunked_at IS NULL AND transcript_text IS NOT NULL AND deleted_at IS NULL
+LIMIT sqlc.arg('lim');

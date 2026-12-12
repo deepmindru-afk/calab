@@ -1,6 +1,6 @@
 /**
  * Composer mentions (docs/05, «Упоминания»). The wire format is `@<user_id>` (+ `@everyone`,
- * `@here`); the field shows `@Имя`. These pure helpers convert between the two and find the
+ * `@here`, and `@&<role_id>` for a role, ADR-0188); the field shows `@Имя`. These pure helpers convert between the two and find the
  * `@query` under the caret. Code spans / blocks are never touched (the server ignores them too).
  */
 
@@ -8,7 +8,7 @@ import { getLocale } from '../i18n';
 import { foldQuery } from './memberSearch';
 import { mentionTargets, parseMarkdown } from './markdown/parse';
 import { achievementForMe } from './achievements';
-import type { Message } from '@calaba/protocol';
+import { RoomType, WorkspaceRole, type Message, type Role, type Room } from '@calaba/protocol';
 
 /**
  * True when a message mentions me (docs/05, «Упоминания»): `@<my id>`, or `@everyone` /
@@ -21,12 +21,42 @@ export function mentionsMe(
   m: { content: string; authorId: string; forward?: unknown; kind?: Message['kind']; system?: Message['system'] },
   myId: string,
   authorMayMentionAll = true,
+  myRoles: ReadonlySet<string> = NO_ROLES,
 ): boolean {
   // An achievement card (ADR-0061 §4) is authored by its recipient and mentions them.
   if (achievementForMe(m, myId)) return true;
   if (!myId || m.authorId === myId || m.forward || !m.content.includes('@')) return false;
-  const { users, everyone } = mentionTargets(parseMarkdown(m.content));
-  return users.includes(myId.toLowerCase()) || (everyone && authorMayMentionAll);
+  const { users, roles, everyone } = mentionTargets(parseMarkdown(m.content));
+  return users.includes(myId.toLowerCase()) || (everyone && authorMayMentionAll) || roles.some((r) => myRoles.has(r));
+}
+
+const NO_ROLES: ReadonlySet<string> = new Set();
+
+/**
+ * May anyone mention this role (ADR-0188, mirrors the server's ListRoleMentionHolders)? Its
+ * «mentionable» flag, but never for the built-in member role: everybody holds it, so mentioning
+ * it is @everyone and takes MENTION_EVERYONE whatever the flag says.
+ */
+export function roleOpenToMention(r: Pick<Role, 'mentionable' | 'builtin'>): boolean {
+  return r.mentionable && r.builtin !== WorkspaceRole.MEMBER;
+}
+
+/**
+ * The roles whose `@&<role_id>` mentions me in a room (ADR-0188, mirrors the server): my roles
+ * that are open to mention, or all of them when the author holds MENTION_EVERYONE there. None in
+ * a task's comments or a DM (the server does not expand roles there), none from a guest author
+ * (a guest's role token is plain text).
+ */
+export function mentionRolesOfMe(
+  myRoles: readonly Pick<Role, 'id' | 'mentionable' | 'builtin'>[],
+  authorMayMentionAll: boolean,
+  room: Pick<Room, 'type'> | undefined,
+  authorIsGuest = false,
+): ReadonlySet<string> {
+  if (authorIsGuest || !room || room.type === RoomType.TASK || room.type === RoomType.DM || room.type === RoomType.NOTES) return NO_ROLES;
+  const out = new Set<string>();
+  for (const r of myRoles) if (roleOpenToMention(r) || authorMayMentionAll) out.add(r.id.toLowerCase());
+  return out.size ? out : NO_ROLES;
 }
 
 const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
@@ -34,7 +64,7 @@ const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
 const BLOCKER = /[\p{L}\p{N}_.@-]/u;
 /** A character that continues a name: `@Анна` must not match inside `@Аннабель`. */
 const NAME_CONT = /[\p{L}\p{N}_]/u;
-const WIRE_RE = new RegExp(`@(${UUID})(?![A-Za-z0-9_])`, 'gi');
+const WIRE_RE = new RegExp(`@(&?${UUID})(?![A-Za-z0-9_])`, 'gi');
 export const SPECIAL = ['everyone', 'here'] as const;
 /** Longest query the popover follows (names are ≤ 32 chars + a little slack). */
 const MAX_QUERY = 40;
@@ -54,6 +84,8 @@ export function codeRanges(text: string): Array<[number, number]> {
 
 const inRanges = (i: number, ranges: Array<[number, number]>): boolean => ranges.some(([a, b]) => i >= a && i < b);
 const atBoundary = (text: string, i: number): boolean => i === 0 || !BLOCKER.test(text[i - 1] ?? '');
+/** `@` right after one of these is part of a URL (`/@user`, `?a=@b`), not a mention to autocomplete. */
+const URL_GLUE = /[/=?#&%+]/;
 
 /**
  * Field → wire: `@Имя` → `@<user_id>` for the names in `known` (name → user id), longest
@@ -81,17 +113,24 @@ export function toWire(text: string, known: ReadonlyMap<string, string>): string
 }
 
 /**
- * Wire → field (editing a sent message): `@<user_id>` → `@Имя`. Returns the text and the
- * name → id map to convert it back on save. Unknown ids stay as they are.
+ * Wire → field (editing a sent message): `@<user_id>` → `@Имя`, `@&<role_id>` → `@Роль` when
+ * `roleNameOf` knows it. Returns the text and the name → id map (a role's id as `&<role_id>`) to
+ * convert it back on save. Unknown ids stay as they are.
  */
-export function fromWire(text: string, nameOf: (id: string) => string | undefined): { text: string; mentions: Map<string, string> } {
+export function fromWire(
+  text: string,
+  nameOf: (id: string) => string | undefined,
+  roleNameOf?: (id: string) => string | undefined,
+): { text: string; mentions: Map<string, string> } {
   const mentions = new Map<string, string>();
   const code = codeRanges(text);
-  const out = text.replace(WIRE_RE, (whole, id: string, at: number) => {
+  const out = text.replace(WIRE_RE, (whole, raw: string, at: number) => {
     if (!atBoundary(text, at) || inRanges(at, code)) return whole;
-    const name = nameOf(id.toLowerCase());
+    const id = raw.toLowerCase();
+    const role = id.startsWith('&');
+    const name = role ? roleNameOf?.(id.slice(1)) : nameOf(id);
     if (!name) return whole;
-    mentions.set(name, id.toLowerCase());
+    mentions.set(name, id);
     return `@${name}`;
   });
   return { text: out, mentions };
@@ -114,6 +153,23 @@ export function exactNames(members: ReadonlyArray<{ id: string; name: string }>)
   return out;
 }
 
+/**
+ * Role names typed exactly that become a role mention (ADR-0188): name → `&<role_id>` for each
+ * name that belongs to one of the given (mentionable) roles and to no member, never `everyone` /
+ * `here`. A member's name always wins, so a typed name never pings a role by surprise.
+ */
+export function exactRoleNames(roles: ReadonlyArray<{ id: string; name: string }>, members: ReadonlyArray<{ name: string }>): Map<string, string> {
+  const taken = new Set(members.map((m) => m.name));
+  const owners = new Map<string, string[]>();
+  for (const r of roles) {
+    if (!r.name || taken.has(r.name) || SPECIAL.some((s) => s === r.name.toLowerCase())) continue;
+    owners.set(r.name, [...(owners.get(r.name) ?? []), r.id]);
+  }
+  const out = new Map<string, string>();
+  for (const [name, ids] of owners) if (ids.length === 1) out.set(name, `&${ids[0] ?? ''}`);
+  return out;
+}
+
 /** The `@query` being typed right before the caret, or null. */
 export function mentionQuery(text: string, caret: number): { start: number; query: string } | null {
   const from = Math.max(0, caret - MAX_QUERY - 1);
@@ -121,7 +177,7 @@ export function mentionQuery(text: string, caret: number): { start: number; quer
     const ch = text[i] ?? '';
     if (ch === '\n' || ch === '`') return null;
     if (ch !== '@') continue;
-    if (!atBoundary(text, i) || inRanges(i, codeRanges(text)) || inOpenCode(text.slice(0, i))) return null;
+    if (!atBoundary(text, i) || URL_GLUE.test(text[i - 1] ?? '') || inRanges(i, codeRanges(text)) || inOpenCode(text.slice(0, i))) return null;
     const query = text.slice(i + 1, caret);
     // Names may contain single spaces («Анна Смирнова»), but not start with one.
     if (/^\s|\s\s|[^\p{L}\p{N}_.\-\s]/u.test(query)) return null;

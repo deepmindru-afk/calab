@@ -32,6 +32,7 @@ import { deCanvas } from './canvas';
 import { deCanvasBoard } from './canvasBoard';
 import { deCanvasPhone } from './canvasPhone';
 import { deCanvasComments } from './canvasComments';
+import { deWikiComments } from './wikiComments';
 import { deCanvasShare } from './canvasShare';
 import { deBoards } from './boards';
 import { deBoards2 } from './boards2';
@@ -120,6 +121,8 @@ export const de: Dict = {
   ...deCanvasBoard,
   ...deCanvasPhone,
   ...deCanvasComments,
+
+  ...deWikiComments,
   ...deCanvasShare,
   ...deBoards,
   ...deBoards2,
@@ -848,6 +851,9 @@ export const de: Dict = {
   'main.webAppOpenLink': 'Link im Browser öffnen',
   'main.webAppCopyLink': 'Linkadresse kopieren',
   'main.webAppOpenPage': 'Seite im Browser öffnen',
+  'main.menuCopyImage': 'Bild kopieren',
+  'main.menuCopyAddress': 'E-Mail-Adresse kopieren',
+  'main.menuWriteTo': 'Neue E-Mail',
   'main.checkoutTitle': 'Zahlung',
   'main.checkoutCancel': 'Abbrechen',
   'auth.internalLink': 'Dies ist ein interner Calab-Link. Wenn er Ihnen geschickt wurde, bitten Sie den Absender, den Link über das Menü „Link…“ zu kopieren',

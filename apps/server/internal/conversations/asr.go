@@ -17,6 +17,8 @@ import (
 	"time"
 	"unicode"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/calaba/calaba/server/internal/blob"
 	"github.com/calaba/calaba/server/internal/db"
 	"github.com/calaba/calaba/server/internal/db/sqlc"
@@ -27,7 +29,9 @@ const (
 	asrLease = 2 * time.Minute
 	// asrTimeout bounds one request (phrases are ≤ 25 s; Grom answers in about a second).
 	asrTimeout = time.Minute
-	// asrMaxAttempts: 5xx and network failures are retried this many times in all (ADR-0181 §5.2).
+	// asrMaxAttempts: 5xx and network failures are retried at least this many times (ADR-0181
+	// §5.2) — and, past them, until the phrase is CRR_ASR_MAX_LAG old: an outage of the
+	// recognizer longer than the attempts' backoff (≈ 20 min) delays the text, it does not lose it.
 	asrMaxAttempts = 8
 	// asrPerWorkspace: phrases one claim takes of a workspace (round robin, ADR-0181 §5.1).
 	asrPerWorkspace = 2
@@ -134,11 +138,12 @@ type aimd struct {
 	limit    float64
 	max      float64
 	inflight int
+	gauge    prometheus.Gauge // the limit (recognition, embeddings)
 }
 
-func newAIMD(ceiling int) *aimd {
-	a := &aimd{limit: float64(ceiling), max: float64(ceiling)}
-	metricASRLimit.Set(a.limit)
+func newAIMD(ceiling int, gauge prometheus.Gauge) *aimd {
+	a := &aimd{limit: float64(ceiling), max: float64(ceiling), gauge: gauge}
+	gauge.Set(a.limit)
 	return a
 }
 
@@ -166,7 +171,7 @@ func (a *aimd) done(ok, overload bool) {
 	case ok:
 		a.limit = min(a.max, a.limit+1)
 	}
-	metricASRLimit.Set(a.limit)
+	a.gauge.Set(a.limit)
 }
 
 // Suspect is the guard against Parakeet leaving Russian (ADR-0181 §5.1 (a)): the answer has
@@ -320,7 +325,9 @@ func (s *Service) recognize(ctx context.Context, p sqlc.CrrPhrase) (ok, overload
 		}
 	}
 	retry := func(why error) {
-		if p.AsrAttempts >= asrMaxAttempts {
+		// Failed for good only when both the attempts and CRR_ASR_MAX_LAG ran out; until then the
+		// phrase stays pending (every 10 min at most) and its conversation's summary waits for it.
+		if p.AsrAttempts >= asrMaxAttempts && time.Since(p.CreatedAt) >= s.cfg.ASRMaxLag {
 			slog.WarnContext(ctx, "crr: recognition failed for good", "phrase", p.ID, "attempts", p.AsrAttempts, "err", why)
 			finish("failed")
 			return

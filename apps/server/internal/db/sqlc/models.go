@@ -541,6 +541,31 @@ type BoardProject struct {
 	UpdatedAt   time.Time
 }
 
+type BoardProjectDocument struct {
+	BoardID    uuid.UUID
+	ProjectID  uuid.UUID
+	WikiPageID uuid.UUID
+	Position   int32
+	CreatedAt  time.Time
+}
+
+type BoardProjectFavorite struct {
+	UserID    uuid.UUID
+	ProjectID uuid.UUID
+	Position  int32
+	CreatedAt time.Time
+	FolderID  *uuid.UUID
+}
+
+type BoardProjectFolder struct {
+	ID          uuid.UUID
+	UserID      uuid.UUID
+	WorkspaceID uuid.UUID
+	Name        string
+	Position    int32
+	CreatedAt   time.Time
+}
+
 type BoardRelease struct {
 	ID          uuid.UUID
 	BoardID     uuid.UUID
@@ -656,6 +681,7 @@ type Bot struct {
 	RevokedAt           *time.Time
 	ActsAsOwner         bool
 	ActsAsOwnerSince    *time.Time
+	OwnerConversations  bool
 }
 
 type BotBlock struct {
@@ -684,10 +710,11 @@ type BotContactShare struct {
 }
 
 type BotDelegation struct {
-	WorkspaceID uuid.UUID
-	BotID       uuid.UUID
-	UserID      uuid.UUID
-	Since       time.Time
+	WorkspaceID   uuid.UUID
+	BotID         uuid.UUID
+	UserID        uuid.UUID
+	Since         time.Time
+	Conversations bool
 }
 
 type BotDelegationDecline struct {
@@ -880,6 +907,27 @@ type CrrAgent struct {
 	LastSeen time.Time
 	Rooms    int32
 	Capacity int32
+	NoAudio  bool
+}
+
+type CrrChunk struct {
+	ID             uuid.UUID
+	ConversationID uuid.UUID
+	WorkspaceID    uuid.UUID
+	RoomID         uuid.UUID
+	FirstPhraseID  uuid.UUID
+	LastPhraseID   uuid.UUID
+	StartedAt      time.Time
+	LastStartedAt  time.Time
+	EndedAt        time.Time
+	Remarks        int32
+	Chars          int32
+	TextHash       []byte
+	Tsv            interface{}
+	EmbedStatus    string
+	EmbedModel     *string
+	EmbedAttempts  int32
+	EmbedNextAt    *time.Time
 }
 
 type CrrConversation struct {
@@ -902,6 +950,7 @@ type CrrConversation struct {
 	CreatedAt      time.Time
 	Attempts       int16
 	NextAt         *time.Time
+	ChunkedAt      *time.Time
 }
 
 type CrrPhrase struct {
@@ -941,6 +990,15 @@ type CrrRoomLease struct {
 	LeaseUntil *time.Time
 	OffAt      *time.Time
 	UpdatedAt  time.Time
+	Audio      bool
+	AudioFrom  int64
+}
+
+type CrrVectorDelete struct {
+	ID          int64
+	ChunkID     *uuid.UUID
+	WorkspaceID uuid.UUID
+	At          time.Time
 }
 
 type Department struct {
@@ -1739,6 +1797,10 @@ type RoomRecording struct {
 	TranscriptText  *string
 	FileStartedAt   *time.Time
 	SpeakersJson    []byte
+	Auto            bool
+	SpeechCoveredMs int32
+	SpeechSource    string
+	PrevGptunnelID  string
 }
 
 type RoomRecordingPolicyLog struct {
@@ -1758,6 +1820,22 @@ type RoomRecordingSpeech struct {
 	StartMs     int32
 	EndMs       int32
 	ReportedAt  time.Time
+}
+
+type RoomRecordingTrackBatch struct {
+	RecordingID uuid.UUID
+	BatchID     uuid.UUID
+	CoveredMs   int32
+}
+
+type RoomRecordingTrackSpeech struct {
+	RecordingID uuid.UUID
+	Identity    string
+	Kind        string
+	UserID      *uuid.UUID
+	SipCallID   *uuid.UUID
+	StartMs     int32
+	EndMs       int32
 }
 
 type Session struct {
@@ -1786,6 +1864,7 @@ type Session struct {
 	Scope                   *string
 	McpClientID             *string
 	SecondFactorAt          *time.Time
+	McpConversations        bool
 }
 
 type SessionWorkspaceAssurance struct {
@@ -2153,21 +2232,24 @@ type TaskDueNotice struct {
 }
 
 type TaskGitLink struct {
-	ID        uuid.UUID
-	TaskID    uuid.UUID
-	Kind      string
-	Provider  string
-	Repo      string
-	Ref       string
-	Title     string
-	Url       string
-	State     string
-	Author    string
-	CreatedAt time.Time
-	UpdatedAt time.Time
-	Draft     bool
-	Seen      []string
-	MergeShas []string
+	ID           uuid.UUID
+	TaskID       uuid.UUID
+	Kind         string
+	Provider     string
+	Repo         string
+	Ref          string
+	Title        string
+	Url          string
+	State        string
+	Author       string
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	Draft        bool
+	Seen         []string
+	MergeShas    []string
+	ChangedFiles *int32
+	Additions    *int32
+	Deletions    *int32
 }
 
 type TaskLabel struct {
@@ -2217,6 +2299,7 @@ type TaskRelease struct {
 	Environment string
 	ReleaseID   uuid.UUID
 	CreatedAt   time.Time
+	Shas        []string
 }
 
 type TaskSearch struct {
@@ -2371,6 +2454,18 @@ type WikiLink struct {
 	Views           int32
 }
 
+type WikiNoticeLog struct {
+	ID          uuid.UUID
+	UserID      uuid.UUID
+	WorkspaceID uuid.UUID
+	PageID      uuid.UUID
+	Kind        int16
+	ActorID     *uuid.UUID
+	PageTitle   string
+	CreatedAt   time.Time
+	Dismissed   bool
+}
+
 type WikiPage struct {
 	ID          uuid.UUID
 	WorkspaceID uuid.UUID
@@ -2392,6 +2487,26 @@ type WikiPage struct {
 	TrashedBy   *uuid.UUID
 	TrashedRoot bool
 	Markdown    *string
+	EditedAt    time.Time
+	NotifiedSeq int64
+	Template    bool
+	ContentRev  int32
+}
+
+type WikiPageComment struct {
+	ID         uuid.UUID
+	PageID     uuid.UUID
+	ParentID   *uuid.UUID
+	AuthorID   *uuid.UUID
+	Body       string
+	Anchor     []byte
+	Mentions   []uuid.UUID
+	Notified   []uuid.UUID
+	ResolvedAt *time.Time
+	ResolvedBy *uuid.UUID
+	CreatedAt  time.Time
+	EditedAt   *time.Time
+	UpdatedAt  time.Time
 }
 
 type WikiPageFile struct {
@@ -2413,12 +2528,16 @@ type WikiPageHead struct {
 	Preview     string
 	DocSize     int32
 	NextSeq     int64
+	EditedAt    time.Time
+	NotifiedSeq int64
 	UpdatedBy   *uuid.UUID
 	CreatedAt   time.Time
 	UpdatedAt   time.Time
 	TrashedAt   *time.Time
 	TrashedBy   *uuid.UUID
 	TrashedRoot bool
+	Template    bool
+	ContentRev  int32
 }
 
 type WikiPageSnapshot struct {
@@ -2427,6 +2546,15 @@ type WikiPageSnapshot struct {
 	ThroughSeq int64
 	SavedBy    *uuid.UUID
 	SavedAt    time.Time
+}
+
+type WikiPageSubscriber struct {
+	PageID     uuid.UUID
+	UserID     uuid.UUID
+	AddedBy    *uuid.UUID
+	CreatedAt  time.Time
+	NotifiedAt *time.Time
+	SeenAt     *time.Time
 }
 
 type WikiPageUpdate struct {
@@ -2733,6 +2861,7 @@ type WorkspaceNotificationSetting struct {
 	Level       string
 	MutedUntil  *time.Time
 	TaskLevel   string
+	WikiLevel   string
 }
 
 type WorkspacePlan struct {

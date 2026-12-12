@@ -88,10 +88,20 @@ type args struct {
 	Reason      string   `json:"reason"`
 	// open_link (CBF-196)
 	URL string `json:"url"`
+	// conversation: a recorded conversation (ADR-0181 addendum)
+	Conversation string `json:"conversation"`
+	// conversations_search (ADR-0186 step 4): the query; people: me, ids, names
+	Query  string   `json:"query"`
+	People []string `json:"people"`
 	// ADR-0175: board projects (create_task, update_task, list_tasks; the project tool)
 	Project *string `json:"project"`
 	Name    string  `json:"name"`
 	Target  *string `json:"target"`
+	// CBF-276: the Wiki (wiki, wiki_page)
+	Page     string `json:"page"`
+	Icon     string `json:"icon"`
+	Trashed  bool   `json:"trashed"`
+	Markdown string `json:"markdown"`
 }
 
 type tool struct {
@@ -308,6 +318,52 @@ var toolDefs = []tool{
 		"full":     map[string]any{"type": "boolean", "description": "wiki: all text (else 50000 chars); task: API object"},
 		"comments": map[string]any{"type": "integer", "description": "task: latest comments, 1-50"},
 	})), openLink},
+	// ADR-0181 addendum (2026-12-07): the archive of recorded voice conversations, read-only;
+	// only when the person allowed this agent «conversations» in Calab.
+	{def("conversations", "My recorded voice-room conversations in a period, newest first: room, time, people, the summary's first line. Needs the person's «conversations» permission for this agent.", schema(nil, map[string]any{
+		"from":      str("ISO 8601, default 7 days ago"),
+		"to":        str("default end of today"),
+		"room":      str("voice room id or name"),
+		"workspace": str("workspace id"),
+		"limit":     map[string]any{"type": "integer", "description": "1-20, default 10"},
+		"cursor":    str("next page"),
+	})), listConversations},
+	{def("conversation", "A recorded conversation: summary and remarks (time, who, text) that I may read.", schema([]string{"conversation"}, map[string]any{
+		"conversation": str("conversation id"),
+		"limit":        map[string]any{"type": "integer", "description": "remarks, 1-1000, default 300"},
+		"cursor":       str("next remarks"),
+	})), readConversation},
+	// ADR-0186 step 4: the archive by words; the agent's own model answers from the remarks found.
+	{def("conversations_search", "Search my recorded voice-room conversations: matching remarks (time, who, text), best first, with the conversation id for conversation. Answer from them yourself. Same permission as conversations.", schema([]string{"query"}, map[string]any{
+		"query":     str("what to find, plain words"),
+		"from":      str("ISO 8601"),
+		"to":        str("ISO 8601"),
+		"room":      str("voice room id or name"),
+		"people":    strs("who spoke or listened: me, ids, names"),
+		"workspace": str("workspace id"),
+		"limit":     map[string]any{"type": "integer", "description": "1-20, default 10"},
+	})), searchConversations},
+	// CBF-276: the Wiki as Markdown.
+	{def("wiki", "The Wiki: pages by words, one level of a tree (or the trash), or one page as Markdown.", schema(nil, map[string]any{
+		"page":      str("id or …/wiki/<id> link: that page as Markdown"),
+		"q":         str("words: matching pages"),
+		"workspace": str("workspace id (its tree; search: only it, else all)"),
+		"parent":    str("the level's page id or link; default the top"),
+		"trashed":   map[string]any{"type": "boolean", "description": "the trash instead of a level"},
+		"full":      map[string]any{"type": "boolean", "description": "page: all text (else 50000 chars)"},
+		"limit":     map[string]any{"type": "integer", "description": "1-20 search, 1-200 list"},
+		"cursor":    str("list: next page"),
+	})), wikiTool},
+	{def("wiki_page", "Create or change a wiki page: create (title, parent, icon, Markdown), update the title / icon / parent / content (replace or append), trash, restore. Content lands as the page's Markdown; its editors' apps import it as they open it — last write wins.", schema(nil, map[string]any{
+		"action":    map[string]any{"type": "string", "enum": []string{"create", "update", "trash", "restore"}, "description": "default update"},
+		"workspace": str("create: workspace id"),
+		"page":      str("id or …/wiki/<id> link"),
+		"title":     str("0-200 chars"),
+		"parent":    str("the parent page; create: a subpage, update: move (empty = the top)"),
+		"icon":      str("one emoji"),
+		"markdown":  str("the content; page links as /wiki/<id>"),
+		"mode":      map[string]any{"type": "string", "enum": []string{"replace", "append"}, "description": "markdown: replace (default) or append"},
+	})), wikiPage},
 }
 
 var (

@@ -6,16 +6,19 @@
 import { mergeAttributes } from '@tiptap/core';
 import { str } from '../../../lib/wiki/markdown';
 import { CodeBlock } from '@tiptap/extension-code-block';
-import { CalloutNode, HighlightMark, ImageNode, ToggleNode, WikiPageLinkNode } from '@calaba/wiki-doc/schema';
+import { AudioNode, CalloutNode, HighlightMark, ImageNode, ToggleNode, WikiPageLinkNode } from '@calaba/wiki-doc/schema';
 import { Mention } from '@tiptap/extension-mention';
 import type { SuggestionOptions } from '@tiptap/suggestion';
 import type { Node as PmNode } from '@tiptap/pm/model';
 import { ReactNodeViewRenderer } from '@tiptap/react';
 import { t } from '../../../i18n';
 import { CalloutView, ImageView } from './NodeViews';
+import { AudioView } from './NodeViews';
 import type { EditorEnv } from './env';
+import { audioPlugin, openAudioChooser } from './audio';
 import { prismPlugin } from './prismPlugin';
 import { mentionSuggestion } from './suggestions';
+import { pageLinkLabel } from './types';
 import { pickImage } from './upload';
 
 declare module '@tiptap/core' {
@@ -24,6 +27,7 @@ declare module '@tiptap/core' {
       setCallout: () => ReturnType;
       setToggle: () => ReturnType;
       pickImage: () => ReturnType;
+      pickAudio: () => ReturnType;
     };
   }
 }
@@ -189,6 +193,33 @@ export const WikiImage = ImageNode.extend<{ env: EditorEnv | null }>({
   },
 });
 
+/**
+ * Audio (schema: @calaba/wiki-doc, CBF-301): a recorded voice note or an uploaded file of the
+ * page. «/Аудио» opens the record / upload chooser; the pill node view plays through the shared
+ * player (one `<audio>` for the whole app — docs/02, echo rule 1).
+ */
+export const WikiAudio = AudioNode.extend<{ env: EditorEnv | null }>({
+  addOptions: () => ({ env: null }),
+  addCommands() {
+    return {
+      pickAudio:
+        () =>
+        ({ editor }) => {
+          const env = this.options.env;
+          if (!env?.uploadAudio || !editor.isEditable) return false;
+          openAudioChooser(editor, env);
+          return true;
+        },
+    };
+  },
+  addProseMirrorPlugins() {
+    return [audioPlugin()];
+  },
+  addNodeView() {
+    return ReactNodeViewRenderer(AudioView);
+  },
+});
+
 /** Mention `@<user id>` (like chat): the label is looked up live; the stored one is a fallback. */
 export function wikiMention(env: EditorEnv) {
   return Mention.extend({
@@ -247,10 +278,11 @@ function pageGlyph(): SVGSVGElement {
 
 /**
  * A link to another wiki page (schema: @calaba/wiki-doc, owner 14.10): the page's icon and its
- * live title from the wiki store (a rename follows), resolved lazily by the page GET; deleted / no
- * access → greyed «Недоступная страница» (no title). Light DOM: each link subscribes on its own and
- * repaints only when what it shows changes. Read mode: a click opens the page in the app; edit mode:
- * ⌘/Ctrl-click (a plain click selects the link).
+ * live title from the wiki store (a rename follows), resolved lazily by the page GET; deleted /
+ * no access → greyed «Недоступная страница», a batch-resolved chip (task descriptions) also knows
+ * «Закрытый документ» (no WIKI_VIEW) and «Документ удалён» (the trash) — never a title. Light
+ * DOM: each link subscribes on its own and repaints only when what it shows changes. Read mode:
+ * a click opens the page in the app; edit mode: ⌘/Ctrl-click (a plain click selects the link).
  */
 export function wikiPageLink(env: EditorEnv) {
   return WikiPageLinkNode.extend({
@@ -274,13 +306,13 @@ export function wikiPageLink(env: EditorEnv) {
           const key = `${id}|${v.state}|${v.icon}|${v.title}`;
           if (key === shown) return;
           shown = key;
-          open = v.state !== 'unavailable';
+          open = v.state === 'page';
           dom.dataset['state'] = v.state;
           dom.dataset['pageId'] = id;
           if (open && env.pages) dom.href = env.pages.url(id);
           else dom.removeAttribute('href');
           icon.replaceChildren(v.state === 'page' && v.icon ? document.createTextNode(v.icon) : pageGlyph());
-          label.textContent = v.state === 'page' ? v.title || t('wiki.untitled') : v.state === 'loading' ? t('wiki.pageLink.loading') : t('wiki.pageLink.unavailable');
+          label.textContent = pageLinkLabel(v);
         };
         paint();
         if (id) env.pages?.ensure(id);

@@ -31,10 +31,12 @@ func (q *Queries) CrrASRQueue(ctx context.Context) (CrrASRQueueRow, error) {
 }
 
 const crrAssignLease = `-- name: CrrAssignLease :one
-INSERT INTO crr_room_leases AS l (room_id, agent_id, generation, lease_until, off_at, updated_at)
-VALUES ($1, $2::text, 1, now() + make_interval(secs => $3::float8), NULL, now())
+INSERT INTO crr_room_leases AS l (room_id, agent_id, generation, lease_until, off_at, updated_at, audio, audio_from)
+VALUES ($1, $2::text, 1, now() + make_interval(secs => $3::float8), NULL, now(),
+    $4::boolean, 1)
 ON CONFLICT (room_id) DO UPDATE SET agent_id = EXCLUDED.agent_id, generation = l.generation + 1,
-    lease_until = EXCLUDED.lease_until, off_at = NULL, updated_at = now()
+    lease_until = EXCLUDED.lease_until, off_at = NULL, updated_at = now(), audio = EXCLUDED.audio,
+    audio_from = CASE WHEN l.audio = EXCLUDED.audio THEN l.audio_from ELSE l.generation + 1 END
 WHERE l.agent_id IS NULL OR l.lease_until IS NULL OR l.lease_until <= now()
 RETURNING generation
 `
@@ -43,12 +45,21 @@ type CrrAssignLeaseParams struct {
 	RoomID     uuid.UUID
 	AgentID    string
 	TtlSeconds float64
+	Audio      bool
 }
 
 // Gives a room to an agent unless another agent holds a live lease; the generation grows (the
-// fencing token). No row: the room is taken.
+// fencing token). audio: the generation records phrases (mode A); false = speech times only (a
+// meeting recording, ADR-0181 addendum 2026-12-08); audio_from: the first generation since which
+// audio has not changed — the intake takes no tail of an older one (a meeting's generation must
+// not pass as mode A's once the room is in mode A again). No row: the room is taken.
 func (q *Queries) CrrAssignLease(ctx context.Context, arg CrrAssignLeaseParams) (int64, error) {
-	row := q.db.QueryRow(ctx, crrAssignLease, arg.RoomID, arg.AgentID, arg.TtlSeconds)
+	row := q.db.QueryRow(ctx, crrAssignLease,
+		arg.RoomID,
+		arg.AgentID,
+		arg.TtlSeconds,
+		arg.Audio,
+	)
 	var generation int64
 	err := row.Scan(&generation)
 	return generation, err
@@ -218,7 +229,7 @@ WHERE c.id IN (
     LIMIT $2
     FOR UPDATE SKIP LOCKED
 )
-RETURNING c.id, c.workspace_id, c.room_id, c.started_at, c.ended_at, c.last_speech_at, c.speech_ms, c.participant_ids, c.has_external, c.status, c.summary, c.summary_model, c.transcript_text, c.audio_deleted_at, c.deleted_at, c.deleted_by, c.created_at, c.attempts, c.next_at
+RETURNING c.id, c.workspace_id, c.room_id, c.started_at, c.ended_at, c.last_speech_at, c.speech_ms, c.participant_ids, c.has_external, c.status, c.summary, c.summary_model, c.transcript_text, c.audio_deleted_at, c.deleted_at, c.deleted_by, c.created_at, c.attempts, c.next_at, c.chunked_at
 `
 
 type CrrClaimSummariesParams struct {
@@ -256,6 +267,7 @@ func (q *Queries) CrrClaimSummaries(ctx context.Context, arg CrrClaimSummariesPa
 			&i.CreatedAt,
 			&i.Attempts,
 			&i.NextAt,
+			&i.ChunkedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -375,7 +387,7 @@ func (q *Queries) CrrConversationAudio(ctx context.Context, ids []uuid.UUID) ([]
 }
 
 const crrConversationNear = `-- name: CrrConversationNear :one
-SELECT id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at FROM crr_conversations
+SELECT id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at, chunked_at FROM crr_conversations
 WHERE room_id = $1 AND deleted_at IS NULL
   AND started_at <= $2::timestamptz + make_interval(secs => $3::float8)
   AND last_speech_at >= $4::timestamptz - make_interval(secs => $3::float8)
@@ -420,6 +432,7 @@ func (q *Queries) CrrConversationNear(ctx context.Context, arg CrrConversationNe
 		&i.CreatedAt,
 		&i.Attempts,
 		&i.NextAt,
+		&i.ChunkedAt,
 	)
 	return i, err
 }
@@ -469,6 +482,38 @@ func (q *Queries) CrrConversationPhrases(ctx context.Context, conversationID uui
 	return items, nil
 }
 
+const crrConversationsToChunk = `-- name: CrrConversationsToChunk :many
+SELECT id FROM crr_conversations
+WHERE workspace_id = ANY ($1::uuid[]) AND chunked_at IS NULL AND transcript_text IS NOT NULL AND deleted_at IS NULL
+LIMIT $2
+`
+
+type CrrConversationsToChunkParams struct {
+	WorkspaceIds []uuid.UUID
+	Lim          int32
+}
+
+// The chunk pass's batch (ADR-0186 §1): assembled, not cut yet, not deleted, in the RAG workspaces.
+func (q *Queries) CrrConversationsToChunk(ctx context.Context, arg CrrConversationsToChunkParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, crrConversationsToChunk, arg.WorkspaceIds, arg.Lim)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const crrDeleteConversations = `-- name: CrrDeleteConversations :execrows
 DELETE FROM crr_conversations c WHERE c.id = ANY ($1::uuid[])
   AND NOT EXISTS (SELECT 1 FROM crr_phrases p WHERE p.conversation_id = c.id AND p.blob_key IS NOT NULL)
@@ -492,6 +537,26 @@ DELETE FROM crr_agents WHERE last_seen < now() - interval '1 hour'
 func (q *Queries) CrrDeleteStaleAgents(ctx context.Context) error {
 	_, err := q.db.Exec(ctx, crrDeleteStaleAgents)
 	return err
+}
+
+const crrDropEmptyConversation = `-- name: CrrDropEmptyConversation :execrows
+UPDATE crr_conversations c SET deleted_at = now(), status = 'done', ended_at = coalesce(c.ended_at, c.last_speech_at)
+WHERE c.id = $1 AND c.status = 'transcribing' AND c.deleted_at IS NULL
+  AND NOT EXISTS (SELECT 1 FROM crr_phrases p WHERE p.conversation_id = c.id
+                  AND (p.asr_status NOT IN ('done', 'skipped') OR btrim(coalesce(p.text, '')) <> ''))
+`
+
+// A recognized conversation without a word (every phrase empty, or its audio gone before
+// recognition; none failed) is nobody's: marked deleted like a person's deletion (every read of
+// the archive filters deleted_at), its rows and audio go right after. The caller holds the room's
+// intake lock (CrrLockRoom), so a phrase being attached is either in (pending: not dropped) or
+// goes to a new conversation.
+func (q *Queries) CrrDropEmptyConversation(ctx context.Context, id uuid.UUID) (int64, error) {
+	result, err := q.db.Exec(ctx, crrDropEmptyConversation, id)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const crrExpireASRLeases = `-- name: CrrExpireASRLeases :exec
@@ -580,10 +645,11 @@ func (q *Queries) CrrExpiredConversations(ctx context.Context, lim int32) ([]uui
 	return items, nil
 }
 
-const crrForgetAudio = `-- name: CrrForgetAudio :exec
+const crrForgetAudio = `-- name: CrrForgetAudio :many
 UPDATE crr_phrases p SET blob_key = NULL
 FROM (SELECT unnest($1::uuid[]) AS id, unnest($2::timestamptz[]) AS started_at) x
-WHERE p.id = x.id AND p.started_at = x.started_at
+WHERE p.id = x.id AND p.started_at = x.started_at AND p.blob_key IS NOT NULL
+RETURNING p.workspace_id, p.bytes
 `
 
 type CrrForgetAudioParams struct {
@@ -591,9 +657,31 @@ type CrrForgetAudioParams struct {
 	Starts []time.Time
 }
 
-func (q *Queries) CrrForgetAudio(ctx context.Context, arg CrrForgetAudioParams) error {
-	_, err := q.db.Exec(ctx, crrForgetAudio, arg.Ids, arg.Starts)
-	return err
+type CrrForgetAudioRow struct {
+	WorkspaceID uuid.UUID
+	Bytes       int32
+}
+
+// Only the keys still set are forgotten and returned: two passes over the same phrases (the purge
+// of a deleted room and the retention pass) give their bytes back to the quota once.
+func (q *Queries) CrrForgetAudio(ctx context.Context, arg CrrForgetAudioParams) ([]CrrForgetAudioRow, error) {
+	rows, err := q.db.Query(ctx, crrForgetAudio, arg.Ids, arg.Starts)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CrrForgetAudioRow{}
+	for rows.Next() {
+		var i CrrForgetAudioRow
+		if err := rows.Scan(&i.WorkspaceID, &i.Bytes); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }
 
 const crrForgetTransientAudio = `-- name: CrrForgetTransientAudio :exec
@@ -640,7 +728,7 @@ const crrInsertConversation = `-- name: CrrInsertConversation :one
 INSERT INTO crr_conversations (workspace_id, room_id, started_at, last_speech_at, status, ended_at)
 VALUES ($1, $2, $3, $4,
         $5, $6)
-RETURNING id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at
+RETURNING id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at, chunked_at
 `
 
 type CrrInsertConversationParams struct {
@@ -682,6 +770,7 @@ func (q *Queries) CrrInsertConversation(ctx context.Context, arg CrrInsertConver
 		&i.CreatedAt,
 		&i.Attempts,
 		&i.NextAt,
+		&i.ChunkedAt,
 	)
 	return i, err
 }
@@ -752,7 +841,7 @@ func (q *Queries) CrrKeyedWorkspaces(ctx context.Context, ids []uuid.UUID) ([]uu
 }
 
 const crrLease = `-- name: CrrLease :one
-SELECT room_id, agent_id, generation, lease_until, off_at, updated_at FROM crr_room_leases WHERE room_id = $1
+SELECT room_id, agent_id, generation, lease_until, off_at, updated_at, audio, audio_from FROM crr_room_leases WHERE room_id = $1
 `
 
 func (q *Queries) CrrLease(ctx context.Context, roomID uuid.UUID) (CrrRoomLease, error) {
@@ -765,12 +854,14 @@ func (q *Queries) CrrLease(ctx context.Context, roomID uuid.UUID) (CrrRoomLease,
 		&i.LeaseUntil,
 		&i.OffAt,
 		&i.UpdatedAt,
+		&i.Audio,
+		&i.AudioFrom,
 	)
 	return i, err
 }
 
 const crrLiveAgents = `-- name: CrrLiveAgents :many
-SELECT a.agent_id, a.capacity,
+SELECT a.agent_id, a.capacity, a.no_audio,
     (SELECT count(*) FROM crr_room_leases l WHERE l.agent_id = a.agent_id AND l.lease_until > now())::integer AS leased
 FROM crr_agents a
 WHERE a.last_seen > now() - make_interval(secs => $1::float8)
@@ -780,6 +871,7 @@ ORDER BY leased, a.agent_id
 type CrrLiveAgentsRow struct {
 	AgentID  string
 	Capacity int32
+	NoAudio  bool
 	Leased   int32
 }
 
@@ -793,7 +885,12 @@ func (q *Queries) CrrLiveAgents(ctx context.Context, ttlSeconds float64) ([]CrrL
 	items := []CrrLiveAgentsRow{}
 	for rows.Next() {
 		var i CrrLiveAgentsRow
-		if err := rows.Scan(&i.AgentID, &i.Capacity, &i.Leased); err != nil {
+		if err := rows.Scan(
+			&i.AgentID,
+			&i.Capacity,
+			&i.NoAudio,
+			&i.Leased,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -805,7 +902,7 @@ func (q *Queries) CrrLiveAgents(ctx context.Context, ttlSeconds float64) ([]CrrL
 }
 
 const crrLiveLeases = `-- name: CrrLiveLeases :many
-SELECT room_id, agent_id::text AS agent_id, generation FROM crr_room_leases
+SELECT room_id, agent_id::text AS agent_id, generation, audio FROM crr_room_leases
 WHERE agent_id IS NOT NULL AND lease_until > now()
 `
 
@@ -813,6 +910,7 @@ type CrrLiveLeasesRow struct {
 	RoomID     uuid.UUID
 	AgentID    string
 	Generation int64
+	Audio      bool
 }
 
 func (q *Queries) CrrLiveLeases(ctx context.Context) ([]CrrLiveLeasesRow, error) {
@@ -824,7 +922,12 @@ func (q *Queries) CrrLiveLeases(ctx context.Context) ([]CrrLiveLeasesRow, error)
 	items := []CrrLiveLeasesRow{}
 	for rows.Next() {
 		var i CrrLiveLeasesRow
-		if err := rows.Scan(&i.RoomID, &i.AgentID, &i.Generation); err != nil {
+		if err := rows.Scan(
+			&i.RoomID,
+			&i.AgentID,
+			&i.Generation,
+			&i.Audio,
+		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
@@ -833,6 +936,17 @@ func (q *Queries) CrrLiveLeases(ctx context.Context) ([]CrrLiveLeasesRow, error)
 		return nil, err
 	}
 	return items, nil
+}
+
+const crrLockQuota = `-- name: CrrLockQuota :exec
+SELECT 1 FROM workspaces WHERE id = $1 FOR NO KEY UPDATE
+`
+
+// The workspace's quota row, locked before any conversation row an intake writes: the order of
+// Reserve (quota) then the attach (conversation), of retention and of uploads.
+func (q *Queries) CrrLockQuota(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, crrLockQuota, id)
+	return err
 }
 
 const crrLockRoom = `-- name: CrrLockRoom :exec
@@ -859,7 +973,7 @@ func (q *Queries) CrrMarkAudioDeleted(ctx context.Context, ids []uuid.UUID) erro
 }
 
 const crrOpenConversationOf = `-- name: CrrOpenConversationOf :one
-SELECT id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at FROM crr_conversations WHERE room_id = $1 AND status = 'open'
+SELECT id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at, chunked_at FROM crr_conversations WHERE room_id = $1 AND status = 'open'
 `
 
 func (q *Queries) CrrOpenConversationOf(ctx context.Context, roomID uuid.UUID) (CrrConversation, error) {
@@ -885,6 +999,7 @@ func (q *Queries) CrrOpenConversationOf(ctx context.Context, roomID uuid.UUID) (
 		&i.CreatedAt,
 		&i.Attempts,
 		&i.NextAt,
+		&i.ChunkedAt,
 	)
 	return i, err
 }
@@ -1083,6 +1198,38 @@ func (q *Queries) CrrPhraseResult(ctx context.Context, arg CrrPhraseResultParams
 	return err
 }
 
+const crrRecordingRooms = `-- name: CrrRecordingRooms :many
+SELECT workspace_id, room_id FROM room_recordings
+WHERE status = 'recording' AND deleted_at IS NULL AND workspace_id = ANY ($1::uuid[])
+`
+
+type CrrRecordingRoomsRow struct {
+	WorkspaceID uuid.UUID
+	RoomID      uuid.UUID
+}
+
+// The rooms with a recording of ADR-0025 in progress (manual or the meeting autorecord) in the
+// given workspaces: the recorder reports their speech times (ADR-0181 addendum 2026-12-08).
+func (q *Queries) CrrRecordingRooms(ctx context.Context, workspaceIds []uuid.UUID) ([]CrrRecordingRoomsRow, error) {
+	rows, err := q.db.Query(ctx, crrRecordingRooms, workspaceIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []CrrRecordingRoomsRow{}
+	for rows.Next() {
+		var i CrrRecordingRoomsRow
+		if err := rows.Scan(&i.WorkspaceID, &i.RoomID); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const crrRecordsCalls = `-- name: CrrRecordsCalls :one
 SELECT coalesce((SELECT record_inbound OR record_outbound FROM sip_accounts WHERE workspace_id = $1), false)::boolean AS on
 `
@@ -1171,9 +1318,10 @@ type CrrRevokeLeaseRow struct {
 	Generation int64
 }
 
-// Recording of the room is switched off (the room's setting, the workspace key, the kill switch):
-// off_at = now, the generation grows, the agent loses the room. Returns the agent and generation
-// it had. No row: nobody held it.
+// Recording of the room is switched off (the room's setting, the workspace key, the kill switch),
+// or changes between phrases and speech times only: off_at = now, the generation grows, the agent
+// loses the room; audio stays that of the revoked generation (its tails are judged by it). Returns
+// the agent and generation it had. No row: nobody held it.
 func (q *Queries) CrrRevokeLease(ctx context.Context, roomID uuid.UUID) (CrrRevokeLeaseRow, error) {
 	row := q.db.QueryRow(ctx, crrRevokeLease, roomID)
 	var i CrrRevokeLeaseRow
@@ -1181,21 +1329,42 @@ func (q *Queries) CrrRevokeLease(ctx context.Context, roomID uuid.UUID) (CrrRevo
 	return i, err
 }
 
+const crrRoomRecording = `-- name: CrrRoomRecording :one
+SELECT EXISTS (SELECT 1 FROM room_recordings WHERE room_id = $1 AND status = 'recording' AND deleted_at IS NULL)::boolean AS recording
+`
+
+// A recording of the room is in progress.
+func (q *Queries) CrrRoomRecording(ctx context.Context, roomID uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, crrRoomRecording, roomID)
+	var recording bool
+	err := row.Scan(&recording)
+	return recording, err
+}
+
 const crrSetTranscript = `-- name: CrrSetTranscript :exec
-UPDATE crr_conversations SET transcript_text = $1, status = $2::text,
+UPDATE crr_conversations SET transcript_text = $1, status = $2::text, chunked_at = NULL,
+    speech_ms = $3::bigint,
     attempts = 0, next_at = CASE WHEN $2::text = 'summarizing' THEN now() END
-WHERE id = $3 AND status = 'transcribing'
+WHERE id = $4 AND status = 'transcribing'
 `
 
 type CrrSetTranscriptParams struct {
 	TranscriptText *string
 	Status         string
+	SpeechMs       int64
 	ID             uuid.UUID
 }
 
-// The transcript is assembled; next: summarizing (next_at = now) or done (no summary).
+// The transcript is assembled; next: summarizing (next_at = now) or done (no summary). Its chunks
+// are cut again (a late phrase re-assembles it: ADR-0186 §1). speech_ms is counted again without
+// the phrases recognized as empty (silence the recorder took for speech).
 func (q *Queries) CrrSetTranscript(ctx context.Context, arg CrrSetTranscriptParams) error {
-	_, err := q.db.Exec(ctx, crrSetTranscript, arg.TranscriptText, arg.Status, arg.ID)
+	_, err := q.db.Exec(ctx, crrSetTranscript,
+		arg.TranscriptText,
+		arg.Status,
+		arg.SpeechMs,
+		arg.ID,
+	)
 	return err
 }
 
@@ -1245,7 +1414,7 @@ func (q *Queries) CrrSummaryRetry(ctx context.Context, arg CrrSummaryRetryParams
 }
 
 const crrTranscribed = `-- name: CrrTranscribed :many
-SELECT c.id, c.workspace_id, c.room_id, c.started_at, c.ended_at, c.last_speech_at, c.speech_ms, c.participant_ids, c.has_external, c.status, c.summary, c.summary_model, c.transcript_text, c.audio_deleted_at, c.deleted_at, c.deleted_by, c.created_at, c.attempts, c.next_at FROM crr_conversations c
+SELECT c.id, c.workspace_id, c.room_id, c.started_at, c.ended_at, c.last_speech_at, c.speech_ms, c.participant_ids, c.has_external, c.status, c.summary, c.summary_model, c.transcript_text, c.audio_deleted_at, c.deleted_at, c.deleted_by, c.created_at, c.attempts, c.next_at, c.chunked_at FROM crr_conversations c
 WHERE c.status = 'transcribing'
   AND NOT EXISTS (SELECT 1 FROM crr_phrases p WHERE p.conversation_id = c.id AND p.asr_status IN ('pending', 'leased'))
 ORDER BY c.last_speech_at
@@ -1282,6 +1451,7 @@ func (q *Queries) CrrTranscribed(ctx context.Context, lim int32) ([]CrrConversat
 			&i.CreatedAt,
 			&i.Attempts,
 			&i.NextAt,
+			&i.ChunkedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -1308,15 +1478,17 @@ func (q *Queries) CrrTryLockNamed(ctx context.Context, name string) (bool, error
 const crrUpsertAgent = `-- name: CrrUpsertAgent :exec
 
 
-INSERT INTO crr_agents (agent_id, last_seen, rooms, capacity)
-VALUES ($1, now(), $2, $3)
-ON CONFLICT (agent_id) DO UPDATE SET last_seen = now(), rooms = EXCLUDED.rooms, capacity = EXCLUDED.capacity
+INSERT INTO crr_agents (agent_id, last_seen, rooms, capacity, no_audio)
+VALUES ($1, now(), $2, $3, $4)
+ON CONFLICT (agent_id) DO UPDATE SET last_seen = now(), rooms = EXCLUDED.rooms, capacity = EXCLUDED.capacity,
+    no_audio = EXCLUDED.no_audio
 `
 
 type CrrUpsertAgentParams struct {
 	AgentID  string
 	Rooms    int32
 	Capacity int32
+	NoAudio  bool
 }
 
 // The continuous recording pipeline (ADR-0181 stage 3b, internal/conversations): recorder agents
@@ -1324,6 +1496,11 @@ type CrrUpsertAgentParams struct {
 // queue (§5.1–5.2), summaries and retention (§7).
 // ---- Agents and leases (§4) ----
 func (q *Queries) CrrUpsertAgent(ctx context.Context, arg CrrUpsertAgentParams) error {
-	_, err := q.db.Exec(ctx, crrUpsertAgent, arg.AgentID, arg.Rooms, arg.Capacity)
+	_, err := q.db.Exec(ctx, crrUpsertAgent,
+		arg.AgentID,
+		arg.Rooms,
+		arg.Capacity,
+		arg.NoAudio,
+	)
 	return err
 }

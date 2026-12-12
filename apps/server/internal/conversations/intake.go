@@ -7,12 +7,16 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 
+	v1 "github.com/calaba/calaba/server/gen/calaba/v1"
+	"github.com/calaba/calaba/server/internal/crr"
 	"github.com/calaba/calaba/server/internal/db"
 	"github.com/calaba/calaba/server/internal/db/sqlc"
 	"github.com/calaba/calaba/server/internal/httpx"
@@ -61,10 +65,14 @@ var (
 	ErrOff = errors.New("conversations: continuous recording is off")
 	// errBadPhrase: the recorder sent something the API will never take.
 	errBadPhrase = errors.New("conversations: bad phrase")
+	// errModeChanging: a phrase of the lease's generation from a room no longer in mode A — the
+	// sweeper has not revoked the generation yet; sent again later, it is judged as its tail.
+	errModeChanging = errors.New("conversations: the room's recording mode is changing")
 )
 
 func (s *Service) intakeRoutes(mux httpx.Router) {
 	mux.Handle("PUT "+recorderwire.PhrasesPath+"{id}", http.HandlerFunc(s.servePhrase))
+	mux.Handle("POST "+recorderwire.SpeechPath+"{id}", http.HandlerFunc(s.serveSpeech))
 }
 
 // servePhrase: PUT /api/internal/recorder/phrases/{id} (ADR-0181 §3.6) — 201 stored, 200 already
@@ -90,6 +98,9 @@ func (s *Service) servePhrase(w http.ResponseWriter, r *http.Request) {
 	case errors.Is(err, errBadPhrase):
 		metricReceived.WithLabelValues("rejected").Inc()
 		http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+	case errors.Is(err, errModeChanging):
+		metricReceived.WithLabelValues("later").Inc()
+		http.Error(w, "the room's recording mode is changing, try again later", http.StatusServiceUnavailable)
 	case err != nil:
 		metricReceived.WithLabelValues("error").Inc()
 		slog.ErrorContext(r.Context(), "crr: phrase intake", "phrase", p.ID, "room", p.Room, "err", err)
@@ -153,6 +164,21 @@ func PhraseKey(ws, conversation, phrase uuid.UUID, started time.Time) string {
 	return fmt.Sprintf("crr/%s/%s/%s/%s.ogg", ws, started.UTC().Format("2006-01"), conversation, phrase)
 }
 
+// continuous reports whether a room is in mode A now (crr.Mode in its workspace's Env).
+func (s *Service) continuous(ctx context.Context, room sqlc.Room) (bool, error) {
+	if room.WorkspaceID == nil {
+		return false, nil
+	}
+	w, err := s.db.Q.GetWorkspace(ctx, *room.WorkspaceID)
+	if db.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return crr.RoomMode(room, s.policy.EnvOf(ctx, w)) == v1.RecordingMode_RECORDING_MODE_CONTINUOUS, nil
+}
+
 // Intake stores a phrase (ADR-0181 §3.6, §4, §5.4, §7): fenced by the room's lease, attached to
 // the room's conversation (or one is opened), its audio in the workspace's files store and
 // quota. created=false: the phrase was already stored (idempotent by id).
@@ -177,6 +203,15 @@ func (s *Service) Intake(ctx context.Context, p Phrase) (created bool, err error
 	if p.Generation > lease.Generation || (p.Generation < lease.Generation && !p.StartedAt.Before(lease.UpdatedAt)) {
 		return false, ErrStale
 	}
+	// Phrases come only from mode A (ADR-0181 addendum 2026-12-08): a meeting's recorder reports
+	// speech times and never audio — a recorder that ignored no_audio would otherwise open a
+	// conversation from a meeting. A lease without audio takes no phrase at all (its tails
+	// included), and neither does a generation older than the lease's run of audio generations
+	// (audio_from): once the room is in mode A again, a meeting generation's tail would
+	// otherwise pass as mode A's.
+	if !lease.Audio || p.Generation < lease.AudioFrom {
+		return false, ErrStale
+	}
 	room, err := s.db.Q.GetRoom(ctx, p.Room)
 	if db.IsNotFound(err) || (err == nil && room.WorkspaceID == nil) {
 		return false, ErrStale
@@ -185,6 +220,21 @@ func (s *Service) Intake(ctx context.Context, p Phrase) (created bool, err error
 		return false, err
 	}
 	ws := *room.WorkspaceID
+	// The room itself must be in mode A now; a tail of an older generation (started before the
+	// recording was switched off, the lease revoked) is kept as before. Only while an agent
+	// holds the lease: then the sweeper revokes the generation within a pass and the phrase
+	// comes again as its tail. A lease nobody holds (the recorder left after its last person,
+	// or the lease ran out) is never revoked — «later» would keep the phrase at the head of
+	// the recorder's spool forever, so it is taken as before.
+	if held := lease.AgentID != nil && lease.LeaseUntil != nil && lease.LeaseUntil.After(time.Now()); held && p.Generation == lease.Generation {
+		on, err := s.continuous(ctx, room)
+		if err != nil {
+			return false, err
+		}
+		if !on {
+			return false, errModeChanging
+		}
+	}
 	var author *uuid.UUID
 	kind, external := p.Kind, false
 	if p.Kind == "user" {
@@ -218,8 +268,18 @@ func (s *Service) Intake(ctx context.Context, p Phrase) (created bool, err error
 	}
 	var key string
 	var opened uuid.UUID // a conversation this phrase opened (ROOM_CONVERSATION)
-	err = s.db.Tx(ctx, func(q *sqlc.Queries) error {
+	intake := func(q *sqlc.Queries) error {
+		// A retry after a deadlock: the previous attempt's object (maybe another conversation's key) goes.
+		s.dropObject(ctx, key)
+		key, created, opened = "", false, uuid.Nil
 		if err := q.CrrLockRoom(ctx, p.Room); err != nil {
+			return err
+		}
+		// A room deleted meanwhile (rooms.Handlers.delete archives it under this lock and
+		// deletes its conversations): no new one opens there.
+		if cur, err := q.GetRoom(ctx, p.Room); db.IsNotFound(err) || (err == nil && cur.ArchivedAt != nil) {
+			return ErrStale
+		} else if err != nil {
 			return err
 		}
 		dup, err := q.CrrPhraseExists(ctx, sqlc.CrrPhraseExistsParams{ID: p.ID, StartedAt: p.StartedAt})
@@ -279,13 +339,10 @@ func (s *Service) Intake(ctx context.Context, p Phrase) (created bool, err error
 		}
 		created = true
 		return nil
-	})
+	}
+	err = retryTx(ctx, func() error { return s.db.Tx(ctx, intake) })
 	if err != nil {
-		if key != "" { // stored, then the transaction failed: the next upload stores it again
-			if derr := s.store.Delete(context.WithoutCancel(ctx), key); derr != nil {
-				slog.WarnContext(ctx, "crr: orphan phrase audio", "key", key, "err", derr)
-			}
-		}
+		s.dropObject(ctx, key) // stored, then the transaction failed: the next upload stores it again
 		return false, err
 	}
 	if created {
@@ -296,6 +353,40 @@ func (s *Service) Intake(ctx context.Context, p Phrase) (created bool, err error
 		s.Notify(ctx, opened)
 	}
 	return created, nil
+}
+
+// dropObject deletes a phrase object whose transaction did not commit.
+func (s *Service) dropObject(ctx context.Context, key string) {
+	if key == "" {
+		return
+	}
+	if err := s.store.Delete(context.WithoutCancel(ctx), key); err != nil {
+		slog.WarnContext(ctx, "crr: orphan phrase audio", "key", key, "err", err)
+	}
+}
+
+// intakeAttempts bounds the tries of the intake transaction.
+var intakeAttempts = 3
+
+// retryTx repeats fn when PostgreSQL aborted its transaction as a deadlock victim (40P01) or on a
+// serialization failure (40001): the other side has committed or rolled back by then. The lock
+// order of Intake (room, then the workspace's quota row, then the conversation rows) avoids the
+// known cycles; the retry covers the ones nobody has met yet. Few tries, a jittered pause.
+func retryTx(ctx context.Context, fn func() error) error {
+	for attempt := 1; ; attempt++ {
+		err := fn()
+		var pg *pgconn.PgError
+		if err == nil || attempt >= intakeAttempts || !errors.As(err, &pg) || (pg.Code != "40P01" && pg.Code != "40001") {
+			return err
+		}
+		metricReceived.WithLabelValues("retried").Inc()
+		slog.WarnContext(ctx, "crr: phrase intake retried", "attempt", attempt, "err", err)
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(time.Duration(20+rand.IntN(80)) * time.Millisecond): //nolint:gosec // jitter
+		}
+	}
 }
 
 // conversationFor finds the room's conversation the phrase belongs to or opens one (ADR-0181 §5.4):
@@ -319,6 +410,12 @@ func (s *Service) conversationFor(ctx context.Context, q *sqlc.Queries, ws uuid.
 		return sqlc.CrrConversation{}, false, err
 	case !p.StartedAt.Before(open.LastSpeechAt) || p.end().Sub(open.StartedAt) > maxConversation:
 		// Newer than the open conversation's speech (beyond the gap, or past its 3 h): it ends.
+		// The workspace's quota row first: Reserve takes it later, then the conversation rows
+		// (attach), and so do retention and uploads; closing before it would hold a conversation
+		// row while waiting for the quota — a cycle with the sweeper's multi-row UPDATE.
+		if err := q.CrrLockQuota(ctx, ws); err != nil {
+			return sqlc.CrrConversation{}, false, err
+		}
 		if err := q.CrrCloseConversation(ctx, open.ID); err != nil {
 			return sqlc.CrrConversation{}, false, err
 		}

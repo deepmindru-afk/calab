@@ -58,9 +58,17 @@ var botRouteGroups = []botRouteGroup{
 		"PUT /api/workspaces/{id}/calendar-subscription",
 		"DELETE /api/workspaces/{id}/calendar-subscription",
 	}},
-	{access: botDeny, why: "the archive of recorded conversations (ADR-0181 §6.4, §12.6): never a bot, as itself or on behalf of its owner — VIEW_CONVERSATIONS is never a bot's, whatever its roles", routes: []string{
+	{access: botDeny, why: "reading the archive of recorded conversations (ADR-0181 §6.4, §12.6): never a bot as itself — VIEW_CONVERSATIONS is never a bot's, whatever its roles; on behalf of a person only with that person's own `conversations` grant (conversations.Granted, ADR-0181 addendum 2026-12-07), read-only", routes: []string{
 		"GET /api/rooms/{id}/conversations",
 		"GET /api/conversations/{id}",
+	}},
+	{access: botDeny, why: "RAG over the archive of recorded conversations (ADR-0186): never a bot as itself; on behalf of a person (and through their MCP connection) only with that person's own `conversations` grant, the same visibility rule as theirs, read-only", routes: []string{
+		"POST /api/conversations/search",
+	}},
+	{access: botDeny, why: "answers over recorded conversations (ADR-0186 step 2): a call on the workspace's AI key for a person in the app only — never a bot, as itself or on behalf; an agent has its own model and reads search", routes: []string{
+		"POST /api/conversations/ask",
+	}},
+	{access: botDeny, why: "the audio and the deletion of recorded conversations (ADR-0181 §6.3, §6.4): never a bot, as itself or on behalf of anyone — VIEW_CONVERSATIONS and MANAGE_RECORDINGS of the archive are people's, the agents' scope is the text only", routes: []string{
 		"GET /api/conversations/{id}/remarks/{rid}/audio",
 		"DELETE /api/conversations/{id}",
 	}},
@@ -76,6 +84,14 @@ var botRouteGroups = []botRouteGroup{
 		"PUT /api/workspaces/{id}/boards/placements",
 		"PUT /api/boards/{id}/hidden",
 		"DELETE /api/boards/{id}/hidden",
+	}},
+	{access: botDeny, why: "a person's own pinned board projects (ADR-0184): the sidebar shortcut, its order and folders, no use to a bot", routes: []string{
+		"PUT /api/boards/{id}/projects/{sid}/favorite",
+		"DELETE /api/boards/{id}/projects/{sid}/favorite",
+		"PUT /api/workspaces/{id}/boards/project-favorites",
+		"POST /api/workspaces/{id}/boards/project-folders",
+		"PATCH /api/workspaces/{id}/boards/project-folders/{fid}",
+		"DELETE /api/workspaces/{id}/boards/project-folders/{fid}",
 	}},
 	// ---------------------------------------------------------------- public
 	{access: botPublic, why: "outside the API or before authentication; /gateway takes IDENTIFY with the bot token", routes: []string{
@@ -117,6 +133,7 @@ var botRouteGroups = []botRouteGroup{
 		"GET /api/public/wiki/{code}",
 		"GET /api/public/wiki/{code}/state",
 		"GET /api/public/wiki/{code}/files/{fileId}",
+		"GET /api/public/wiki/{code}/comments", // CBF-302: the page's threads, read-only, no token read at all
 		"GET /api/wiki/pages/{id}/sync",
 		"GET /api/canvas/items/{id}/sync",
 		"GET /api/public/canvas/{code}",
@@ -130,6 +147,7 @@ var botRouteGroups = []botRouteGroup{
 	{access: botPublic, why: "the room recorder (ADR-0181 §3): its own bearer token (RECORDER_AGENT_TOKEN), never a user's or a bot's", routes: []string{
 		"GET /api/internal/recorder-agent",
 		"PUT /api/internal/recorder/phrases/{id}",
+		"POST /api/internal/recorder/speech/{id}",
 	}},
 	{access: botPublic, why: "the SIP registration agent (ADR-0121): its own bearer token (SIPREG_AGENT_TOKEN), never a user's or a bot's", routes: []string{
 		"GET /api/internal/sipreg-agent",
@@ -331,6 +349,10 @@ var botRouteGroups = []botRouteGroup{
 		"PATCH /api/boards/{id}/projects/{sid}",
 		"DELETE /api/boards/{id}/projects/{sid}",
 		"POST /api/tasks/{id}/convert-to-project",
+		"GET /api/boards/{id}/projects/{sid}/documents", // CBF-293
+		"POST /api/boards/{id}/projects/{sid}/documents",
+		"PUT /api/boards/{id}/projects/{sid}/documents/order",
+		"DELETE /api/boards/{id}/projects/{sid}/documents/{did}",
 		"GET /api/boards/{id}/views",
 		"POST /api/boards/{id}/views",
 		"PATCH /api/boards/{id}/views/{sid}",
@@ -415,16 +437,20 @@ var botRouteGroups = []botRouteGroup{
 	{access: botAllow, why: "Wiki (ADR-0096 §2 addendum): the wiki bits of the roles and the page overrides", routes: []string{
 		"GET /api/workspaces/{id}/wiki/pages",
 		"POST /api/workspaces/{id}/wiki/pages",
+		"GET /api/workspaces/{id}/wiki/templates",
 		"POST /api/workspaces/{id}/wiki/trash/empty",
 		"GET /api/workspaces/{id}/wiki/activity",
 		"GET /api/workspaces/{id}/wiki/settings",
 		"PUT /api/workspaces/{id}/wiki/settings",
+		"GET /api/workspaces/{id}/wiki/page-info",
 		"GET /api/wiki/pages/{id}",
 		"PATCH /api/wiki/pages/{id}",
 		"DELETE /api/wiki/pages/{id}",
 		"POST /api/wiki/pages/{id}/trash",
 		"POST /api/wiki/pages/{id}/restore",
+		"POST /api/wiki/pages/{id}/template",
 		"GET /api/wiki/pages/{id}/content",
+		"PUT /api/wiki/pages/{id}/content", // CBF-276: a content write as Markdown
 		"GET /api/wiki/pages/{id}/path",
 		"GET /api/wiki/pages/{id}/activity",
 		"GET /api/wiki/pages/{id}/permissions",
@@ -434,6 +460,20 @@ var botRouteGroups = []botRouteGroup{
 		"GET /api/wiki/pages/{id}/versions",
 		"GET /api/wiki/pages/{id}/versions/{vid}",
 		"POST /api/wiki/pages/{id}/files",
+		"GET /api/wiki/pages/{id}/subscribers",
+		"PUT /api/wiki/pages/{id}/subscribers/{uid}",
+		"DELETE /api/wiki/pages/{id}/subscribers/{uid}",
+		"PUT /api/wiki/pages/{id}/read",
+		"GET /api/me/wiki-notices",
+	}},
+
+	{access: botDeny, why: "wiki page comments (CBF-302), like the canvas comments (ADR-0127 wave 4): people only — a comment is conversational, the bot SDK has nothing for it yet and a bot is never @mentioned in a comment; the page itself and its content stay botAllow above", routes: []string{
+		"GET /api/wiki/pages/{id}/comments",
+		"POST /api/wiki/pages/{id}/comments",
+		"PATCH /api/wiki/pages/{id}/comments/{cid}",
+		"DELETE /api/wiki/pages/{id}/comments/{cid}",
+		"POST /api/wiki/pages/{id}/comments/{cid}/resolve",
+		"POST /api/wiki/pages/{id}/comments/{cid}/unresolve",
 	}},
 
 	// ---------------------------------------------------------------- allow: opened by ADR-0109
@@ -565,10 +605,11 @@ var botRouteGroups = []botRouteGroup{
 		"POST /api/workspaces/{id}/members/{userId}/achievements",
 		"DELETE /api/workspaces/{id}/members/{userId}/achievements/{grantId}",
 	}},
-	{access: botAllow, onBehalf: onBehalfClosed, why: "ADR-0109: rooms and meetings — a temporary room made permanent (MANAGE_ROOM of the workspace), recordings (who started it, MANAGE_MESSAGES of the room or MANAGE_RECORDINGS; recheck and resend also need MANAGE_RECORDINGS of a bot), meeting comments (whoever sees the meeting; edit — the author; delete — the author or who may change the meeting)", routes: []string{
+	{access: botAllow, onBehalf: onBehalfClosed, why: "ADR-0109: rooms and meetings — a temporary room made permanent (MANAGE_ROOM of the workspace), recordings (who started it, MANAGE_MESSAGES of the room or MANAGE_RECORDINGS; recheck, resend and retranscribe also need MANAGE_RECORDINGS of a bot), meeting comments (whoever sees the meeting; edit — the author; delete — the author or who may change the meeting)", routes: []string{
 		"POST /api/rooms/{id}/make-permanent",
 		"POST /api/rooms/{id}/recordings/{rid}/recheck",
 		"POST /api/rooms/{id}/recordings/{rid}/reupload",
+		"POST /api/rooms/{id}/recordings/{rid}/retranscribe",
 		"DELETE /api/rooms/{id}/recordings/{rid}",
 		"GET /api/events/{id}/comments",
 		"POST /api/events/{id}/comments",
@@ -586,6 +627,7 @@ var botRouteGroups = []botRouteGroup{
 	// ---------------------------------------------------------------- deny: people only
 	{access: botDeny, why: "account security: a bot has no password, email, sessions, push devices or nickname of its own; it authenticates with its token only (ADR-0031 §2)", routes: []string{
 		"GET /api/me/sessions",
+		"PATCH /api/me/sessions/{id}",
 		"DELETE /api/me/sessions/{id}",
 		"PATCH /api/me/password",
 		"PATCH /api/me/email",
@@ -942,6 +984,7 @@ var botAudited = map[string]bool{
 	"POST /api/workspaces/{id}/members/{userId}/achievements":             true,
 	"DELETE /api/workspaces/{id}/members/{userId}/achievements/{grantId}": true,
 	"POST /api/rooms/{id}/make-permanent":                                 true,
+	"POST /api/rooms/{id}/recordings/{rid}/retranscribe":                  true, // billed in GPTunneL like a new recording (CBF-280)
 	"DELETE /api/rooms/{id}/recordings/{rid}":                             true,
 }
 
@@ -968,6 +1011,13 @@ const (
 var onBehalfRoutes = withGroupOnBehalf(map[string]onBehalfAccess{
 	// a person's decision (ADR-0049, ADR-0051 §5)
 	"POST /api/tasks/{id}/approval": onBehalfOpen,
+	// the person's archive of recorded conversations, read-only, only with their own
+	// `conversations` grant (conversations.Granted; ADR-0181 addendum 2026-12-07)
+	"GET /api/rooms/{id}/conversations": onBehalfOpen,
+	"GET /api/conversations/{id}":       onBehalfOpen,
+	// and its search by words (ADR-0186 step 4); a member's consent is per workspace and the
+	// search spans the caller's workspaces: closed to it by identityRoutes (scopeAggregate)
+	"POST /api/conversations/search": onBehalfOpen,
 	// the owner's account: the profile and its picture are the person's
 	"PATCH /api/me":       onBehalfClosed,
 	"POST /api/me/avatar": onBehalfClosed,

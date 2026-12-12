@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -12,6 +14,7 @@ import (
 	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/calaba/calaba/server/internal/recorderwire"
@@ -40,9 +43,17 @@ type room struct {
 	gen   atomic.Int64
 	token string
 
-	mu       sync.Mutex
-	allow    map[string]bool
-	sip      bool
+	mu    sync.Mutex
+	allow map[string]bool
+	sip   bool
+	// speech: report the speech times (a recording is in progress); noAudio: no phrases (not
+	// mode A). recorderwire.Command, ADR-0181 addendum 2026-12-08.
+	speech, noAudio bool
+	// audioFrom: when a no_audio room began giving phrases (an assign that changed its mode
+	// while the recorder was in it); phrases that started earlier are never sent.
+	audioFrom time.Time
+	// bare mirrors noAudio for the packet path (read without mu): the segmenters keep no Opus data.
+	bare     atomic.Bool
 	lk       *lksdk.Room
 	tracks   map[string]*trackRec // by track sid
 	speakers map[string]speaker   // by identity
@@ -55,12 +66,86 @@ type speaker struct {
 	last   time.Time // the last update that had the author active, or that ended it
 }
 
+// trackRec is one microphone track. Its packet path (push, tick, flush; under mu): the
+// reorder buffer puts the packets in sequence order, the speech gate classifies them and the
+// segmenter cuts phrases.
 type trackRec struct {
 	sid      string
 	identity string
 	meta     phraseMeta
 	mu       sync.Mutex
+	rb       reorder
 	seg      *segmenter
+	gate     int                  // RECORDER_SIZE_GATE_BYTES
+	needAS   bool                 // the gate also needs LiveKit's ActiveSpeakers
+	near     func(time.Time) bool // the author was an active speaker around then (nil: never)
+	muted    func() bool          // the publication is muted now (nil: never)
+	bare     *atomic.Bool         // the room sends no audio: the segmenter keeps only times (nil: never)
+}
+
+// pathCounts are a track's packet counts since the caller last read them (metrics).
+type pathCounts struct {
+	speech, silence, late, malformed int
+	reordered, lost, resyncs         int
+	gateSamples                      int
+}
+
+func (tr *trackRec) push(p rtpIn, c *pathCounts) []phrase {
+	late, reordered, lost, resyncs := tr.rb.Late, tr.rb.Reordered, tr.rb.Lost, tr.rb.Resyncs
+	out := tr.feed(tr.rb.Push(p), c)
+	c.late += tr.rb.Late - late
+	c.reordered += tr.rb.Reordered - reordered
+	c.lost += tr.rb.Lost - lost
+	c.resyncs += tr.rb.Resyncs - resyncs
+	return out
+}
+
+// tick releases what the reorder buffer held too long and closes a phrase silent by the wall clock.
+func (tr *trackRec) tick(now time.Time, c *pathCounts) []phrase {
+	lost := tr.rb.Lost
+	out := tr.feed(tr.rb.Tick(now), c)
+	c.lost += tr.rb.Lost - lost
+	return append(out, tr.seg.Tick(now)...)
+}
+
+// flush ends the track: the held packets, then the open phrase.
+func (tr *trackRec) flush(c *pathCounts) []phrase {
+	lost := tr.rb.Lost
+	out := tr.feed(tr.rb.Flush(), c)
+	c.lost += tr.rb.Lost - lost
+	return append(out, tr.seg.Flush()...)
+}
+
+// feed passes packets in order through the speech gate to the segmenter.
+func (tr *trackRec) feed(rs []released, c *pathCounts) []phrase {
+	tr.seg.SetTimesOnly(tr.bare != nil && tr.bare.Load())
+	var out []phrase
+	// A muted publication still sends: the client disables the track and Opus DTX keeps
+	// refreshing the comfort noise with a frame above the gate every ~400 ms.
+	muted := tr.muted != nil && tr.muted()
+	for i := range rs {
+		x := &rs[i]
+		as := tr.near != nil && tr.near(x.At)
+		speech := gateSpeech(len(x.Data), tr.gate, tr.needAS, as, muted)
+		late, bad, resyncs := tr.seg.Late, tr.seg.Malformed, tr.seg.Resyncs
+		out = append(out, tr.seg.Push(packet{TS: x.TS, At: x.At, Data: x.Data, Speech: speech, ActiveSpeaker: as,
+			Resync: x.Resync})...)
+		if !x.Resync { // a marked restart is already counted by the reorder buffer
+			c.resyncs += tr.seg.Resyncs - resyncs
+		}
+		switch {
+		case tr.seg.Late > late:
+			c.late++
+		case tr.seg.Malformed > bad:
+			c.malformed++
+		case speech:
+			c.speech++
+			c.gateSamples += opusSamples(x.Data)
+		default:
+			c.silence++
+		}
+	}
+	return out
 }
 
 func (r *room) join() error {
@@ -89,6 +174,7 @@ func (r *room) join() error {
 		}
 	}
 	cb.OnActiveSpeakersChanged = r.onSpeakers
+	cb.OnParticipantDisconnected = func(rp *lksdk.RemoteParticipant) { r.forgetSpeaker(rp.Identity()) }
 	cb.OnDisconnected = func() { r.m.forget(r, "disconnected") }
 
 	jwt := r.token // the API's (hidden, subscribe only, rec:<agent>)
@@ -118,6 +204,9 @@ func (r *room) join() error {
 		return errors.New("left while joining")
 	}
 	r.lk, r.lastSeen = lk, time.Now()
+	if r.speech {
+		r.m.speech.open(speechKey{rid: r.rid, gen: r.gen.Load()}, r.name, r.lastSeen)
+	}
 	r.mu.Unlock()
 	r.subscribeAll(lk)
 	go r.loop()
@@ -140,7 +229,7 @@ func (r *room) maybeSubscribe(pub *lksdk.RemoteTrackPublication, rp *lksdk.Remot
 	if pub.Kind() != lksdk.TrackKindAudio || pub.Source() != livekit.TrackSource_MICROPHONE {
 		return
 	}
-	if _, ok := r.person(rp.Identity(), kindOf(rp)); !ok {
+	if _, ok := r.person(rp.Identity(), kindOf(rp), rp.Attributes()); !ok {
 		return
 	}
 	if err := pub.SetSubscribed(true); err != nil {
@@ -150,12 +239,15 @@ func (r *room) maybeSubscribe(pub *lksdk.RemoteTrackPublication, rp *lksdk.Remot
 
 // person tells a recorded author: in the API mode a listed identity, or a phone line where the
 // workspace records calls; in the prototype config.person.
-func (r *room) person(identity string, kind livekit.ParticipantInfo_Kind) (string, bool) {
+func (r *room) person(identity string, kind livekit.ParticipantInfo_Kind, attrs map[string]string) (string, bool) {
 	r.mu.Lock()
 	allow, sip := r.allow, r.sip
 	r.mu.Unlock()
 	if allow == nil {
-		return r.m.cfg.person(identity, kind)
+		return r.m.cfg.person(identity, kind, attrs)
+	}
+	if isBot(attrs) { // the API never lists a bot; a stale list must not let one in either
+		return "", false
 	}
 	switch kind {
 	case livekit.ParticipantInfo_SIP:
@@ -166,44 +258,143 @@ func (r *room) person(identity string, kind livekit.ParticipantInfo_Kind) (strin
 	return "", false
 }
 
-// setPeople replaces who is recorded (the API's identities) and subscribes to the newcomers.
-func (r *room) setPeople(identities []string, sip bool) {
+// setPeople replaces who is recorded (the API's identities) and what is sent of them, and
+// subscribes to the newcomers.
+func (r *room) setPeople(identities []string, sip, speech, noAudio bool) {
+	r.update(0, identities, sip, speech, noAudio)
+}
+
+// update is setPeople under a newer generation too (gen > the room's: an assign while already in
+// the room). The generation and the mode change in one step: a phrase closing meanwhile is sent
+// either as the old generation in its mode or as the new one in its own, never mixed (a phrase
+// under a generation without audio would make the API take the room away). The speech window of
+// the old generation ends, the new one's starts.
+func (r *room) update(gen int64, identities []string, sip, speech, noAudio bool) {
 	allow := make(map[string]bool, len(identities))
 	for _, id := range identities {
 		allow[id] = true
 	}
+	now := time.Now()
 	r.mu.Lock()
-	r.allow, r.sip = allow, sip
+	old := r.gen.Load()
+	if gen > old {
+		r.gen.Store(gen)
+	} else {
+		gen = old
+	}
+	if r.noAudio && !noAudio {
+		// The room starts giving phrases: what was said before this moment was said in a room
+		// that sent no audio (a meeting) and stays unsent — the open phrases too.
+		r.audioFrom = now
+	}
+	dropSIP := r.sip && !sip
+	r.allow, r.sip, r.noAudio = allow, sip, noAudio
+	r.bare.Store(noAudio)
 	lk := r.lk
+	was := r.speech
+	r.speech = speech
+	if lk != nil && !r.closed {
+		if was && (!speech || gen != old) {
+			r.m.speech.close(speechKey{rid: r.rid, gen: old}, now)
+		}
+		if speech && (!was || gen != old) {
+			r.m.speech.open(speechKey{rid: r.rid, gen: gen}, r.name, now)
+		}
+	}
 	r.mu.Unlock()
 	if lk != nil {
+		if dropSIP {
+			r.unsubscribeSIP(lk)
+		}
 		r.subscribeAll(lk)
 	}
 }
 
-// emit hands closed phrases to the writer under the room's current generation.
+// unsubscribeSIP stops listening to the phone lines (the workspace stopped recording calls,
+// ADR-0181 §3.2): their readers end and flush the open phrase, said while it still recorded.
+func (r *room) unsubscribeSIP(lk *lksdk.Room) {
+	for _, rp := range lk.GetRemoteParticipants() {
+		if kindOf(rp) != livekit.ParticipantInfo_SIP {
+			continue
+		}
+		for _, p := range rp.TrackPublications() {
+			if pub, ok := p.(*lksdk.RemoteTrackPublication); ok && pub.IsSubscribed() {
+				if err := pub.SetSubscribed(false); err != nil {
+					slog.Warn("recorder: unsubscribe a phone line", "room", r.name, "identity", rp.Identity(), "err", err)
+				}
+			}
+		}
+	}
+}
+
+// emit hands closed phrases to the writer under the room's current generation — as speech
+// spans too where the room reports speech, and only as spans where it takes no audio.
 func (r *room) emit(out []phrase, meta phraseMeta) {
+	if len(out) == 0 {
+		return
+	}
+	r.mu.Lock()
 	meta.Generation = r.gen.Load()
+	speech, noAudio, audioFrom := r.speech, r.noAudio, r.audioFrom
+	r.mu.Unlock()
+	if speech {
+		r.spans(out, meta)
+	}
+	if noAudio {
+		return
+	}
+	if !audioFrom.IsZero() || slices.ContainsFunc(out, func(p phrase) bool { return p.Bare }) {
+		// Was a no_audio room: only what started after it began giving audio, and with its audio.
+		kept := out[:0:0]
+		for i := range out {
+			if !out[i].Bare && !out[i].StartedAt.Before(audioFrom) {
+				kept = append(kept, out[i])
+			}
+		}
+		if out = kept; len(out) == 0 {
+			return
+		}
+	}
 	r.m.emit(out, meta)
 }
 
 func (r *room) onSpeakers(ps []lksdk.Participant) {
 	r.m.met.speakerUpdates.Inc()
-	now := time.Now()
-	in := make(map[string]bool, len(ps))
-	for _, p := range ps {
-		in[p.Identity()] = true
+	ids := make([]string, len(ps))
+	for i, p := range ps {
+		ids[i] = p.Identity()
 	}
+	r.setSpeakers(ids, time.Now())
+}
+
+// speakerKeep: an inactive author's entry is dropped this long after it ended — then it no
+// longer counts for activeNear (the window, plus the reorder buffer's hold of older packets).
+const speakerKeep = 2 * activeSpeakerWindow
+
+// setSpeakers applies an ActiveSpeakers update: the listed authors are active, the others
+// stop; an entry that no longer counts is dropped, so the map holds only recent speakers.
+func (r *room) setSpeakers(ids []string, now time.Time) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	for id, s := range r.speakers {
-		if s.active && !in[id] {
+		switch {
+		case slices.Contains(ids, id):
+		case s.active:
 			r.speakers[id] = speaker{active: false, last: now}
+		case now.Sub(s.last) > speakerKeep:
+			delete(r.speakers, id)
 		}
 	}
-	for id := range in {
+	for _, id := range ids {
 		r.speakers[id] = speaker{active: true, last: now}
 	}
+}
+
+// forgetSpeaker drops a participant that left the room.
+func (r *room) forgetSpeaker(identity string) {
+	r.mu.Lock()
+	delete(r.speakers, identity)
+	r.mu.Unlock()
 }
 
 func (r *room) activeNear(identity string, at time.Time) bool {
@@ -216,7 +407,7 @@ func (r *room) activeNear(identity string, at time.Time) bool {
 func (r *room) read(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp *lksdk.RemoteParticipant) {
 	defer r.m.readers.Done() // Add is in OnTrackSubscribed
 	identity := rp.Identity()
-	kind, _ := r.person(identity, kindOf(rp))
+	kind, _ := r.person(identity, kindOf(rp), rp.Attributes())
 	if !strings.EqualFold(t.Codec().MimeType, webrtc.MimeTypeOpus) {
 		slog.Warn("recorder: not Opus, skipped", "room", r.name, "identity", identity, "mime", t.Codec().MimeType)
 		r.m.met.packets.WithLabelValues("non_opus").Inc()
@@ -235,7 +426,9 @@ func (r *room) read(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp
 	if u, _, ok := strings.Cut(identity, ":"); ok && kind == "user" {
 		meta.UserID = u
 	}
-	tr := &trackRec{sid: pub.SID(), identity: identity, meta: meta, seg: newSegmenter(r.m.cfg.seg)}
+	tr := &trackRec{sid: pub.SID(), identity: identity, meta: meta, seg: newSegmenter(r.m.cfg.seg),
+		gate: r.m.cfg.sizeGate, needAS: needAS, near: func(at time.Time) bool { return r.activeNear(identity, at) },
+		muted: pub.IsMuted, bare: &r.bare}
 	r.mu.Lock()
 	if r.closed {
 		r.mu.Unlock()
@@ -255,37 +448,38 @@ func (r *room) read(t *webrtc.TrackRemote, pub *lksdk.RemoteTrackPublication, rp
 		r.mu.Unlock()
 		r.m.met.tracksSubscribed.Dec()
 		r.m.tracks.Add(-1)
+		var c pathCounts
 		tr.mu.Lock()
-		out := tr.seg.Flush()
+		out := tr.flush(&c)
 		tr.mu.Unlock()
+		r.m.met.path(&c)
 		r.emit(out, meta)
 	}()
+	// One buffer and packet for the track's life (ReadRTP allocates both per packet): the
+	// reorder buffer copies what it keeps. ≥ pion's receive MTU (1460).
+	buf := make([]byte, 1500)
+	var pkt rtp.Packet
+	var c pathCounts
 	for {
-		pkt, _, err := t.ReadRTP()
+		n, _, err := t.Read(buf)
+		if errors.Is(err, io.ErrShortBuffer) {
+			r.m.met.path(&pathCounts{malformed: 1})
+			continue
+		}
 		if err != nil {
 			return
+		}
+		if pkt.Unmarshal(buf[:n]) != nil {
+			r.m.met.path(&pathCounts{malformed: 1})
+			continue
 		}
 		if len(pkt.Payload) == 0 { // padding
 			continue
 		}
-		at := time.Now()
-		as := r.activeNear(identity, at)
-		speech := gateSpeech(len(pkt.Payload), r.m.cfg.sizeGate, needAS, as)
 		tr.mu.Lock()
-		late, bad := tr.seg.Late, tr.seg.Malformed
-		out := tr.seg.Push(packet{TS: pkt.Timestamp, At: at, Data: pkt.Payload, Speech: speech, ActiveSpeaker: as})
-		switch {
-		case tr.seg.Late > late:
-			r.m.met.packet("late")
-		case tr.seg.Malformed > bad:
-			r.m.met.packet("malformed")
-		case speech:
-			r.m.met.packet("speech")
-			r.m.met.gateSeconds.Add(durationOf(opusSamples(pkt.Payload)).Seconds())
-		default:
-			r.m.met.packet("silence")
-		}
+		out := tr.push(rtpIn{Seq: pkt.SequenceNumber, TS: pkt.Timestamp, SSRC: pkt.SSRC, At: time.Now(), Payload: pkt.Payload}, &c)
 		tr.mu.Unlock()
+		r.m.met.path(&c)
 		r.emit(out, meta)
 	}
 }
@@ -310,7 +504,8 @@ func (r *room) loop() {
 		people := 0
 		api := r.m.api != nil
 		for _, rp := range lk.GetRemoteParticipants() {
-			if _, ok := r.m.cfg.person(rp.Identity(), kindOf(rp)); ok || (api && anyone(rp.Identity(), kindOf(rp))) {
+			attrs := rp.Attributes()
+			if _, ok := r.m.cfg.person(rp.Identity(), kindOf(rp), attrs); ok || (api && anyone(rp.Identity(), kindOf(rp), attrs)) {
 				people++
 			}
 		}
@@ -324,12 +519,14 @@ func (r *room) loop() {
 			return
 		}
 		last = now
+		var c pathCounts
 		for _, tr := range tracks {
 			tr.mu.Lock()
-			out := tr.seg.Tick(now)
+			out := tr.tick(now, &c)
 			tr.mu.Unlock()
 			r.emit(out, tr.meta)
 		}
+		r.m.met.path(&c)
 	}
 }
 
@@ -348,6 +545,7 @@ func (r *room) leave(why string) {
 	}
 	r.closed = true
 	lk := r.lk
+	clear(r.speakers)
 	r.mu.Unlock()
 	r.m.forget(r, why)
 	if lk != nil {
@@ -375,6 +573,7 @@ type manager struct {
 	// The API mode (api.go): nil in the prototype.
 	api      *apiClient
 	draining atomic.Bool // shutting down: phrases go to the spool, not the API
+	speech   *speechBuf  // speech times of recorded meetings waiting for their batch (speech.go)
 }
 
 type job struct {
@@ -384,7 +583,7 @@ type job struct {
 
 func newManager(cfg config, sp *spool, met *metrics) *manager {
 	m := &manager{cfg: cfg, identity: "rec:" + cfg.agentID, spool: sp, met: met, rooms: map[string]*room{},
-		phrases: make(chan job, 1024)}
+		phrases: make(chan job, 1024), speech: newSpeechBuf()}
 	if cfg.apiURL != "" {
 		m.api = newAPIClient(cfg.apiURL, cfg.agentToken)
 	} else {
@@ -453,6 +652,9 @@ func (m *manager) forget(r *room, why string) {
 	m.mu.Unlock()
 	r.mu.Lock()
 	r.closed = true
+	if r.speech {
+		m.speech.close(speechKey{rid: r.rid, gen: r.gen.Load()}, time.Now())
+	}
 	r.mu.Unlock()
 	if left && m.api != nil {
 		m.api.event(recorderwire.Event{Op: recorderwire.OpLeft, Room: r.rid, Generation: r.gen.Load(), Why: why})
@@ -506,7 +708,7 @@ func (m *manager) poll(ctx context.Context) {
 		}
 		people := 0
 		for _, p := range ps.GetParticipants() {
-			if _, ok := m.cfg.person(p.GetIdentity(), p.GetKind()); ok {
+			if _, ok := m.cfg.person(p.GetIdentity(), p.GetKind(), p.GetAttributes()); ok {
 				people++
 			}
 		}

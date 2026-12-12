@@ -11,25 +11,42 @@ import (
 	"github.com/google/uuid"
 )
 
-const crrConversationAudience = `-- name: CrrConversationAudience :many
-SELECT DISTINCT user_id FROM crr_presence WHERE conversation_id = $1
+const crrConversationHearers = `-- name: CrrConversationHearers :many
+SELECT u.user_id, (NOT EXISTS (
+    SELECT 1 FROM crr_phrases ap WHERE ap.conversation_id = $1::uuid AND NOT EXISTS (
+        SELECT 1 FROM crr_presence hp WHERE hp.conversation_id = ap.conversation_id AND hp.user_id = u.user_id
+          AND hp.joined_at < ap.started_at + ap.duration_ms * interval '1 millisecond'
+          AND (hp.left_at IS NULL OR hp.left_at > ap.started_at))))::boolean AS heard_all
+FROM (SELECT DISTINCT pr.user_id FROM crr_presence pr WHERE pr.conversation_id = $1::uuid) u
+WHERE EXISTS (
+    SELECT 1 FROM crr_phrases sp WHERE sp.conversation_id = $1::uuid AND EXISTS (
+        SELECT 1 FROM crr_presence hp WHERE hp.conversation_id = sp.conversation_id AND hp.user_id = u.user_id
+          AND hp.joined_at < sp.started_at + sp.duration_ms * interval '1 millisecond'
+          AND (hp.left_at IS NULL OR hp.left_at > sp.started_at)))
 `
 
-// The people a conversation's events go to besides the bit holders: whoever was in its voice
-// (guests are filtered by the gateway, which knows the roles).
-func (q *Queries) CrrConversationAudience(ctx context.Context, conversationID uuid.UUID) ([]uuid.UUID, error) {
-	rows, err := q.db.Query(ctx, crrConversationAudience, conversationID)
+type CrrConversationHearersRow struct {
+	UserID   uuid.UUID
+	HeardAll bool
+}
+
+// The people a conversation's events go to besides the bit holders (guests are filtered by the
+// gateway, which knows the roles): who of its voice heard any of its remarks (ADR-0181 §6.4), and
+// whether every one (heard_all: a full participant; else a partial one). «Heard» is conversations.Bound.heard: a
+// presence interval overlaps the remark. Those who heard nothing read nothing and are left out.
+func (q *Queries) CrrConversationHearers(ctx context.Context, id uuid.UUID) ([]CrrConversationHearersRow, error) {
+	rows, err := q.db.Query(ctx, crrConversationHearers, id)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	items := []uuid.UUID{}
+	items := []CrrConversationHearersRow{}
 	for rows.Next() {
-		var user_id uuid.UUID
-		if err := rows.Scan(&user_id); err != nil {
+		var i CrrConversationHearersRow
+		if err := rows.Scan(&i.UserID, &i.HeardAll); err != nil {
 			return nil, err
 		}
-		items = append(items, user_id)
+		items = append(items, i)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -54,7 +71,7 @@ func (q *Queries) CrrConversationWorkspace(ctx context.Context, id uuid.UUID) (u
 }
 
 const crrConversationsByIDs = `-- name: CrrConversationsByIDs :many
-SELECT id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at FROM crr_conversations WHERE id = ANY ($1::uuid[])
+SELECT id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at, chunked_at FROM crr_conversations WHERE id = ANY ($1::uuid[])
 `
 
 func (q *Queries) CrrConversationsByIDs(ctx context.Context, ids []uuid.UUID) ([]CrrConversation, error) {
@@ -86,6 +103,7 @@ func (q *Queries) CrrConversationsByIDs(ctx context.Context, ids []uuid.UUID) ([
 			&i.CreatedAt,
 			&i.Attempts,
 			&i.NextAt,
+			&i.ChunkedAt,
 		); err != nil {
 			return nil, err
 		}
@@ -124,7 +142,7 @@ func (q *Queries) CrrDeletedConversations(ctx context.Context, lim int32) ([]uui
 }
 
 const crrGetConversation = `-- name: CrrGetConversation :one
-SELECT id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at FROM crr_conversations WHERE id = $1 AND deleted_at IS NULL
+SELECT id, workspace_id, room_id, started_at, ended_at, last_speech_at, speech_ms, participant_ids, has_external, status, summary, summary_model, transcript_text, audio_deleted_at, deleted_at, deleted_by, created_at, attempts, next_at, chunked_at FROM crr_conversations WHERE id = $1 AND deleted_at IS NULL
 `
 
 func (q *Queries) CrrGetConversation(ctx context.Context, id uuid.UUID) (CrrConversation, error) {
@@ -150,8 +168,20 @@ func (q *Queries) CrrGetConversation(ctx context.Context, id uuid.UUID) (CrrConv
 		&i.CreatedAt,
 		&i.Attempts,
 		&i.NextAt,
+		&i.ChunkedAt,
 	)
 	return i, err
+}
+
+const crrLockWorkspaceConversations = `-- name: CrrLockWorkspaceConversations :exec
+SELECT id FROM crr_conversations WHERE workspace_id = $1 FOR UPDATE
+`
+
+// The conversations of a workspace being deleted, locked: a phrase's intake holds a KEY SHARE lock
+// of its conversation row until it commits, so the deletion waits for it and then sees its audio.
+func (q *Queries) CrrLockWorkspaceConversations(ctx context.Context, workspaceID uuid.UUID) error {
+	_, err := q.db.Exec(ctx, crrLockWorkspaceConversations, workspaceID)
+	return err
 }
 
 const crrMarkConversationDeleted = `-- name: CrrMarkConversationDeleted :execrows
@@ -175,4 +205,66 @@ func (q *Queries) CrrMarkConversationDeleted(ctx context.Context, arg CrrMarkCon
 		return 0, err
 	}
 	return result.RowsAffected(), nil
+}
+
+const crrMarkRoomConversationsDeleted = `-- name: CrrMarkRoomConversationsDeleted :many
+UPDATE crr_conversations SET deleted_at = now(), deleted_by = $1, status = 'done',
+    ended_at = coalesce(ended_at, last_speech_at)
+WHERE room_id = $2 AND deleted_at IS NULL
+RETURNING id
+`
+
+type CrrMarkRoomConversationsDeletedParams struct {
+	Actor  *uuid.UUID
+	RoomID uuid.UUID
+}
+
+// The room is deleted (a permanent room's DELETE hides it for good, ADR-0181 §12.1): its
+// conversations are nobody's from this commit on, like a person's deletion; the rows, the audio
+// and the quota go right after (Service.Purge) or with the retention pass
+// (CrrDeletedConversations).
+func (q *Queries) CrrMarkRoomConversationsDeleted(ctx context.Context, arg CrrMarkRoomConversationsDeletedParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, crrMarkRoomConversationsDeleted, arg.Actor, arg.RoomID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []uuid.UUID{}
+	for rows.Next() {
+		var id uuid.UUID
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		items = append(items, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const crrWorkspaceAudioKeys = `-- name: CrrWorkspaceAudioKeys :many
+SELECT blob_key::text AS blob_key FROM crr_phrases WHERE workspace_id = $1 AND blob_key IS NOT NULL
+`
+
+// The audio objects of a workspace being deleted: its rows go by cascade, the objects are removed
+// from the store after the commit (as its files).
+func (q *Queries) CrrWorkspaceAudioKeys(ctx context.Context, workspaceID uuid.UUID) ([]string, error) {
+	rows, err := q.db.Query(ctx, crrWorkspaceAudioKeys, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []string{}
+	for rows.Next() {
+		var blob_key string
+		if err := rows.Scan(&blob_key); err != nil {
+			return nil, err
+		}
+		items = append(items, blob_key)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
 }

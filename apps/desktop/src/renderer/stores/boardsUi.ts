@@ -17,7 +17,7 @@ import { SUBTASK_SORTS, type SubtaskSort } from '../lib/boards/subtaskRows';
  * the view (kanban / list / timeline), the filter, grouping, sort, «Показывать завершённые» and
  * hidden columns. Leaving the mode (icon, Esc) keeps all of it: coming back restores the board.
  */
-export type ViewKind = 'kanban' | 'list' | 'timeline';
+export type ViewKind = 'kanban' | 'list' | 'timeline' | 'calendar' | 'projects';
 export type GroupBy = 'status' | 'focus' | 'assignee' | 'priority' | 'label' | 'milestone' | 'project' | 'release' | 'none';
 export type Nesting = 'all' | 'matching' | 'flat';
 export type SortBy = 'manual' | 'updated' | 'due' | 'priority' | 'key';
@@ -27,6 +27,11 @@ export const isGroupBy = (v: unknown): v is GroupBy => typeof v === 'string' && 
 
 export interface BoardPrefs {
   kind: ViewKind;
+  /**
+   * The task view (kanban / list / timeline) the viewer left before opening «Проекты»: the
+   * «Задачи» tab returns to it instead of the default (CBF-263). Not a UI state on its own.
+   */
+  lastKind?: ViewKind;
   /** The saved view applied ('' = none; changing the filter keeps it, marked «изменён»). */
   viewId: string;
   filter: FilterState;
@@ -45,7 +50,9 @@ export interface BoardPrefs {
   /** Timeline: the scale and the grouping (older stored prefs lack them: see DEFAULT_PREFS). */
   zoom?: Zoom;
   tlGroup?: TimelineGroup;
-  /** «Показывать подзадачи» (list and kanban; older stored prefs lack it: read as on, see subtasksShown). */
+  /** Calendar: the shown month `YYYY-MM` (older stored prefs lack it: the today's month). */
+  calMonth?: string;
+  /** «Показывать подзадачи» (the list's tree; the kanban keeps subtasks in the parent card, CBF-277; older stored prefs lack it: read as on, see subtasksShown). */
   subtasks?: boolean;
   /** List groups collapsed by the viewer: `<groupBy>:<group key>` (older stored prefs lack it). */
   collapsed?: string[];
@@ -85,8 +92,19 @@ export type CardMenu = 'status' | 'priority' | 'assignee' | 'label' | 'due' | 'e
 interface BoardsUiState {
   /** The boards mode is on (the room column shows boards). */
   active: boolean;
+  /**
+   * The «Проекты» tab's name query per board (CBF-263 round 2): the field lives in the title
+   * row, the page's list filters by it. Not persisted — a restart starts clean.
+   */
+  projectQuery: Record<string, string>;
+  setProjectQuery: (boardId: string, q: string) => void;
   /** Workspace → the open board id, or MY_TASKS. */
   boardOf: Record<string, string>;
+  /**
+   * Workspace → the project whose screen is open over that workspace's board ('' = the board
+   * itself). Not persisted: a restart opens the plain board. Opening a board clears it.
+   */
+  projectOf: Record<string, string>;
   /** The open task: full screen over the board on the desktop (owner 14.10, Linear), a pushed screen on the phone. */
   taskId: string | null;
   /** The «Все задачи» query the open task was opened from (#89): the crumbs start with it; '' = not from a search. */
@@ -94,6 +112,9 @@ interface BoardsUiState {
   /** The board whose task archive is shown in place of the board (not persisted). */
   archiveOf: string | null;
   setArchiveOf: (boardId: string | null) => void;
+  /** The board whose project's full documents list is shown in place of the board (CBF-294; not persisted). */
+  projectDocsOf: string | null;
+  setProjectDocsOf: (boardId: string | null) => void;
   prefs: Record<string, BoardPrefs>;
   /** Keyboard focus of the board (a card / row), multi-selection (X, Shift/⌘-click). */
   focused: string | null;
@@ -110,6 +131,8 @@ interface BoardsUiState {
     statusId?: string;
     priority?: TaskPriority;
     parentId?: string;
+    /** The project to start in (the project screen's «+», ADR-0184 §B). */
+    projectId?: string;
     fromMessage?: { id: string; text: string };
     markParentOf?: string;
     blockRelation?: { otherId: string; direction: 'blocks' | 'blocked' };
@@ -177,6 +200,10 @@ interface BoardsUiState {
   setActive: (on: boolean) => void;
   toggle: () => void;
   openBoard: (workspaceId: string, boardId: string) => void;
+  /** Opens a project's screen over its board (ADR-0184 §B): the board opens, the project over it. */
+  openProject: (workspaceId: string, boardId: string, projectId: string) => void;
+  /** Back to the plain board; the project screen's filter goes with it. */
+  closeProject: (workspaceId: string) => void;
   /** `from`: the search query the task is opened from; stepping to another task keeps it, closing clears it. */
   openTask: (taskId: string | null, from?: string) => void;
   setPrefs: (boardId: string, patch: Partial<BoardPrefs>) => void;
@@ -207,11 +234,16 @@ export const useBoardsUi = create<BoardsUiState>()(
   persist(
     (set) => ({
       active: false,
+      projectQuery: {},
+      setProjectQuery: (boardId, q) => set((s) => (s.projectQuery[boardId] === q ? {} : { projectQuery: { ...s.projectQuery, [boardId]: q } })),
       boardOf: {},
+      projectOf: {},
       taskId: null,
       searchFrom: '',
       archiveOf: null,
       setArchiveOf: (archiveOf) => set((s) => (s.archiveOf === archiveOf ? {} : { archiveOf, selected: {}, filterOpen: false })),
+      projectDocsOf: null,
+      setProjectDocsOf: (projectDocsOf) => set((s) => (s.projectDocsOf === projectDocsOf ? {} : { projectDocsOf })),
       prefs: {},
       focused: null,
       selected: {},
@@ -272,13 +304,30 @@ export const useBoardsUi = create<BoardsUiState>()(
       setActive: (active) => set(active ? { active } : { active, filterOpen: false, helpOpen: false, menu: null }),
       toggle: () => set((s) => (s.active ? { active: false, filterOpen: false, helpOpen: false, menu: null } : { active: true })),
       openBoard: (wsId, boardId) =>
-        set((s) => (s.boardOf[wsId] === boardId && s.active ? {} : { active: true, boardOf: { ...s.boardOf, [wsId]: boardId }, taskId: null, searchFrom: '', archiveOf: s.archiveOf === boardId ? s.archiveOf : null, selected: {}, focused: null, filterOpen: false })),
+        set((s) => {
+          // A click on a board row leaves the project screen of the workspace (ADR-0184 §B).
+          if (s.boardOf[wsId] === boardId && s.active) return s.projectOf[wsId] ? { projectOf: { ...s.projectOf, [wsId]: '' } } : {};
+          return { active: true, boardOf: { ...s.boardOf, [wsId]: boardId }, projectOf: { ...s.projectOf, [wsId]: '' }, taskId: null, searchFrom: '', archiveOf: s.archiveOf === boardId ? s.archiveOf : null, projectDocsOf: null, selected: {}, focused: null, filterOpen: false };
+        }),
+      openProject: (wsId, boardId, projectId) =>
+        set((s) =>
+          s.boardOf[wsId] === boardId && s.projectOf[wsId] === projectId && s.active
+            ? {}
+            : { active: true, boardOf: { ...s.boardOf, [wsId]: boardId }, projectOf: { ...s.projectOf, [wsId]: projectId }, taskId: null, searchFrom: '', archiveOf: null, projectDocsOf: null, selected: {}, focused: null, filterOpen: false },
+        ),
+      closeProject: (wsId) => set((s) => (s.projectOf[wsId] ? { projectOf: { ...s.projectOf, [wsId]: '' } } : {})),
       openTask: (taskId, from) =>
         set((s) => {
           const searchFrom = taskId === null ? '' : (from ?? (s.taskId ? s.searchFrom : ''));
           return s.taskId === taskId && s.searchFrom === searchFrom ? {} : { taskId, searchFrom };
         }),
-      setPrefs: (boardId, patch) => set((s) => ({ prefs: { ...s.prefs, [boardId]: { ...DEFAULT_PREFS, ...s.prefs[boardId], ...patch } } })),
+      setPrefs: (boardId, patch) =>
+        set((s) => {
+          const prefs = { ...DEFAULT_PREFS, ...s.prefs[boardId], ...patch };
+          // Every switch to a task view remembers it: the «Задачи» tab returns to it after «Проекты».
+          if (patch.kind && patch.kind !== 'projects') prefs.lastKind = patch.kind;
+          return { prefs: { ...s.prefs, [boardId]: prefs } };
+        }),
       setFocused: (focused) => set((s) => (s.focused === focused ? {} : { focused })),
       setSelected: (selected) => set({ selected }),
       toggleSelected: (id) =>
