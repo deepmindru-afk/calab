@@ -63,6 +63,7 @@ import { enAi } from './ai';
 import { enSmartTask } from './smartTask';
 import { enTaskSearch } from './taskSearch';
 import { enWebApps } from './webapps';
+import { enThreads } from './threads';
 
 /** English UI strings (ADR-0022): same keys and placeholders as `ru`; glossary docs/i18n-glossary.md. */
 export const en: Dict = {
@@ -88,6 +89,7 @@ export const en: Dict = {
   ...enSmartTask,
   ...enTaskSearch,
   ...enWebApps,
+  ...enThreads,
   ...enDm,
   ...enNotes,
   ...enSearch,
@@ -327,6 +329,13 @@ export const en: Dict = {
   'roomMenu.settings': 'Settings',
   'room.settingsTitle': 'Room: {name}',
   'room.tabPerms': 'Permissions',
+  'room.access.whoPublic': 'The workspace owner, admins and anyone with the “Manage room” permission can change access',
+  'room.access.whoPrivate': 'Only those given the “Manage room” permission in this room can change access — usually its creator',
+  'room.access.privateRead': 'Only the creator and the people on the list see the room — not even admins',
+  'room.access.noRules': 'No special rules — the workspace roles’ rights apply',
+  'room.access.restFooter': 'Other rights follow the workspace role',
+  'room.accessOpen': 'Room access',
+  'roomMenu.access': 'Access',
   'room.mediaText': '“Workspace default” uses the workspace setting.',
   'room.markRead': 'Mark as read',
   'room.swipeRead': 'Read',

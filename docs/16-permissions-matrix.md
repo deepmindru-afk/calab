@@ -174,7 +174,8 @@
 |---|---|---|---|
 | Раздел «Диск», список, скачивание, история папки | `DISK_VIEW` на элемент | `internal/disk`, `files.CanRead` | `DiskScreen`, `PhoneDisk` |
 | Создать папку, загрузить в папку | `DISK_WRITE` на папку | `internal/disk` (`UploadWith`) | `DiskBar`, `Dialogs` |
-| Переименовать, переместить, в корзину, доступ, ссылка | владелец элемента или `DISK_MANAGE` | `internal/disk` | `ItemMenu` по `DiskItem.my_bits` |
+| Переименовать, переместить, в корзину, доступ, ссылка | владелец элемента (с `DISK_WRITE`) или `DISK_MANAGE` | `internal/disk` | `ItemMenu` по `DiskItem.my_bits` (`canShare`) |
+| Читать «Доступ…» (`GET /api/disk/items/{id}/permissions`, CBF-309) | `DISK_VIEW` на элемент; `can_manage` в ответе; гость без права менять — без строк | `internal/disk` | `TreeAccessEditor` только чтение |
 | Срок корзины, очистка всей корзины, чужие ссылки, журнал диска | `DISK_MANAGE` | `internal/disk` | `DiskSettings` |
 | «Докупить место» (кнопки пока неактивны) | `BILLING_VIEW` | — | `PlanTab` |
 
@@ -189,6 +190,7 @@
 | Раздел «Вики», дерево, чтение страницы, история версий | `WIKI_VIEW` на страницу | `internal/wiki` (W2) | (W4) |
 | Править содержимое (`/sync` с приёмом правок), создать подстраницу | `WIKI_WRITE` на страницу (на верхнем уровне — в пространстве) | `internal/wiki` (W2) | (W4) |
 | Переименовать, иконка, обложка, перенести, в корзину, доступ, ссылка | владелец страницы или `WIKI_MANAGE` (`perm.WikiStructureAllowed`) | `internal/wiki` (W2) | по `WikiPage.my_bits` (W4) |
+| Читать «Доступ» (`GET /api/wiki/pages/{id}/permissions`, CBF-309) | `WIKI_VIEW` на страницу; `can_manage` в ответе; гость без права менять — без строк | `internal/wiki` | `TreeAccessEditor` только чтение |
 | Срок корзины, очистка всей корзины, чужие ссылки, журнал вики | `WIKI_MANAGE` | `internal/wiki` (W2) | (W4) |
 | Пакетный резолв ссылок на страницы вне вики (`GET /api/workspaces/{id}/wiki/page-info?ids=`, чип документа в описании задачи) | любой участник пространства; название и иконка — только при `WIKI_VIEW` на страницу, иначе лишь факт существования (`can_see: false`, без названия); страница в корзине — `trashed`; удалённый id в ответе отсутствует | `internal/wiki` `pageInfo` | чип описания задачи (`lib/boards/pageInfo.ts`) |
 | Комментарии страницы (CBF-302, ADR-0189): читать, писать (корень и ответ) | `WIKI_VIEW` на страницу (комментирование — не правка документа); корзина — 409, бот — 403, анонимно — только публичной ссылкой (`GET /api/public/wiki/{code}/comments`, чтение) | `internal/wiki/comments.go` | пометки и треды (`features/wiki/comments`) |
@@ -204,6 +206,7 @@
 | Раздел «Холст», дерево, открыть холст, история версий | `CANVAS_VIEW` на элемент | `internal/canvas` | `features/canvas` |
 | Править содержимое (`/sync` с приёмом правок), создать папку или холст | `CANVAS_WRITE` на элемент (на верхнем уровне — в пространстве) | `internal/canvas` | `features/canvas` (без `WRITE` — «Только просмотр») |
 | Переименовать, перенести, в корзину, доступ | владелец элемента или `CANVAS_MANAGE` (`perm.CanvasStructureAllowed`); перенос — ещё `CANVAS_WRITE` в целевой папке | `internal/canvas` | по `CanvasItem.my_bits` (`canvasStructureAllowed`) |
+| Читать «Доступ» (`GET /api/canvas/items/{id}/permissions`, CBF-309) | `CANVAS_VIEW` на элемент; `can_manage` в ответе; гость без права менять — без строк | `internal/canvas` | `TreeAccessEditor` только чтение |
 | Срок корзины, очистка всей корзины, журнал холста | `CANVAS_MANAGE` | `internal/canvas` | `features/canvas` (настройки, корзина) |
 | События `CANVAS_ITEM_UPSERT` / `REMOVE`, поиск `canvas` | `CANVAS_VIEW` на элемент (цепочка доступа, `perm.ComputeCanvasItemIn`) | `gateway` / `search` | `features/canvas` (по событиям дерева) |
 | Комментарии холста: читать (`GET …/comments`, события `CANVAS_COMMENT_*`) | `CANVAS_VIEW` на холст (нет — 404, и по id комментария) | `internal/canvas` (`comments.go`), `gateway` (цепочка холста) | `features/canvas/view/comments` |
@@ -227,7 +230,8 @@
 | Расписание входящих: рабочие часы, «нерабочее время →» (`PUT …/sip/schedule`, ADR-0138) | `MANAGE_INTEGRATIONS` ws (не гость), тариф телефонии; боты — так же | `sip.putSchedule` | — |
 | Свои звонки в журнале раздела (`GET …/sip/journal?scope=mine`, деталь своего звонка, `…/journal/seen`) | участник, не гость (звонил, ему звонили, ответил, переводил); боты — так же | `sip.listJournal`, `sip.journalEntry`, `sip.journalSeen` | — |
 | Все звонки раздела, фильтр по сотруднику (`scope=all`, `user=`) | `VIEW_JOURNALS` ws (не гость); звонки комнат, которых не видно, пропускаются; деталь чужого звонка без бита — 404 | `sip.listJournal`, `sip.journalEntry` | — |
-| Запись разговора в детали звонка | `DISK_VIEW` на файл записи (не в корзине), иначе поля нет | `sip.recordingFor` | — |
+| Живые звонки пространства — «Сейчас» (`GET …/sip/calls`, событие `SIP_CALLS_CHANGED`; ADR-0128, поправка CBF-314 R3) | `MANAGE_INTEGRATIONS` ws **или** `VIEW_JOURNALS` ws, не гость; номер целиком — только с `VIEW_JOURNALS`, иначе маской (`number_masked`, без `participant_identity`/`provider_call_id`); звонки комнат, которых не видно, пропускаются; имя звонящего (caller ID) — только людям с `VIEW_JOURNALS`; боты — только с `MANAGE_INTEGRATIONS`, без caller ID, событие — никогда | `sip.MayWatchLive`, `sip.activeCalls`, `gateway/hub.go` | `features/telephony/access.ts` `useMayWatchLive` |
+| Запись разговора: в детали звонка, признак `has_recording` в списке, `filter=recorded`, флаг в `SIP_JOURNAL_ENTRY` (CBF-314 R6) | `DISK_VIEW` на файл записи (не в корзине), иначе ни поля, ни флага, ни строки в фильтре | `sip.recordingVisible` (`recordingsFor`, `recordedClasses`), шлюз `diskSees` | — |
 | Контакты: читать, создать, править (ADR-0137 §2) | видит раздел: не гость и (`MANAGE_INTEGRATIONS` ws или `Workspace.sip_enabled` и (`PLACE_CALLS` ws или `VIEW_JOURNALS` ws или внутренний номер)); создать/править — ещё тариф телефонии; боты — так же | `sip.sectionMember` | — |
 | Контакты: удалить | автор или `MANAGE_INTEGRATIONS` ws (и видит раздел) | `sip.deleteContact` | — |
 | Контакты: импорт / экспорт CSV | `MANAGE_INTEGRATIONS` ws (импорт — и тариф); боты — так же | `sip.importContacts`, `sip.exportContacts` | — |

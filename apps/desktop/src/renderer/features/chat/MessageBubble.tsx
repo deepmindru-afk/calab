@@ -1,6 +1,6 @@
 import { type FileMeta, type Message, type PermissionBits } from '@calaba/protocol';
 import * as ContextMenu from '../../components/radix/context-menu';
-import { AlertCircle, Check, Clock3, Download, FileText, RotateCw } from 'lucide-react';
+import { AlertCircle, Check, Clock3, Download, FileText, MessagesSquare, RotateCw } from 'lucide-react';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type FocusEvent, type MouseEvent as ReactMouseEvent, type PointerEvent, type ReactNode, type SyntheticEvent } from 'react';
 import { Avatar } from '../../components/Avatar';
 import { Tip, cx } from '../../components/ui';
@@ -9,6 +9,7 @@ import { thumbnailPath } from '../../lib/api/endpoints';
 import { THUMB_LARGE, thumbWidthPath, wantsLargeThumb } from '../../lib/thumbs';
 import { fmt, toDate, useTimeFormat } from '../../lib/format';
 import { Markdown } from '../../lib/markdown/Markdown';
+import type { TaskKeyRenderer } from '../../lib/boards/taskKeys';
 import { hasTable } from '../../lib/markdown/table';
 import { RichBody } from './RichBody';
 import { firstLink, isEmojiOnly, parseMarkdown } from '../../lib/markdown/parse';
@@ -23,6 +24,7 @@ import { dropFailed, retrySend, setEmbedsHidden, toggleReaction } from '../../se
 import { messageById, useMessages, type ChatMessage, type PendingUpload } from '../../stores/messages';
 import { Ticks } from './ReadReceipts';
 import { useSession } from '../../stores/session';
+import { useDms } from '../../stores/dms';
 import { keepsCardWithoutPreview } from '../../lib/ownBoardLink';
 import { linkOrigins } from '../../services/links';
 import { useUi } from '../../stores/ui';
@@ -30,6 +32,10 @@ import { memberName, useFormerInfo, useResolveUnknown, useWorkspaces } from '../
 import { roleColorCss, rolesOfMember } from '../../lib/roles';
 import { useChatView } from './chatView';
 import { selState, useChatSelect } from './chatSelect';
+import { composerKey, useThreadScope, useThreadsOn } from './thread/scope';
+import { ThreadStrip } from './thread/ThreadStrip';
+import { openThread } from '../../services/threads';
+import { threadMessageById, useThreads } from '../../stores/threads';
 import { ReactionTip } from './ReactionTip';
 import { userColorIndex, type RowMeta } from './grouping';
 import { LinkPreview } from './LinkPreview';
@@ -41,6 +47,7 @@ import { createHoverIntent, placeActionBar } from './hoverIntent';
 import { previewPartsOf, useMentionLabel } from './mentionText';
 import { PreviewRuns } from './PreviewRuns';
 import { MessageMenu } from './MessageMenu';
+import { MD_ROOT_ATTR, menuFragment, notePress } from './menuSelection';
 import { MemberContextMenu } from '../people/MemberContextMenu';
 import { openProfile } from '../people/actions';
 import { ProfileTarget } from '../../components/ProfileTarget';
@@ -134,6 +141,8 @@ export const isImage = (f: FileMeta): boolean => isImageAttachment(f);
 export interface RowProps {
   /** No web (OpenGraph) previews for this feed's links: task comments (CBF-238). Our own cards stay. */
   noPreview?: boolean;
+  /** Task keys in the text are links (task comments, CBF-311); a stable function per task. */
+  taskKeys?: TaskKeyRenderer | undefined;
   c: ChatMessage;
   meta: RowMeta;
   own: boolean;
@@ -144,7 +153,7 @@ export interface RowProps {
 }
 
 /** One feed row: optional date / «new» pills, avatar column (others), the bubble. */
-export const MessageRow = memo(function MessageRow({ c, meta, own, workspaceId, roomId, perms, highlighted, noPreview }: RowProps): ReactNode {
+export const MessageRow = memo(function MessageRow({ c, meta, own, workspaceId, roomId, perms, highlighted, noPreview, taskKeys }: RowProps): ReactNode {
   // Memo row: re-render on a language / clock format switch too (ADR-0022, docs/09 #73).
   useLocale();
   useTimeFormat();
@@ -155,9 +164,12 @@ export const MessageRow = memo(function MessageRow({ c, meta, own, workspaceId, 
   const former = !!useFormerInfo(workspaceId, m.authorId);
   // Phone: a left swipe replies (Telegram iOS) — whoever may reply from the menu.
   const mobile = useMobile();
-  const reply = useCallback(() => useUi.getState().setReply(roomId, m.id), [roomId, m.id]);
+  // In a thread (ADR-0192) the reply goes to the thread's composer; no selection mode there.
+  const scope = useThreadScope();
+  const threadsOn = useThreadsOn();
+  const reply = useCallback(() => useUi.getState().setReply(composerKey(roomId, scope), m.id), [roomId, scope, m.id]);
   // Selection mode (CBF-199): a primitive per row — 0 off, 1 not picked, 2 picked.
-  const sel = useChatSelect(selState(roomId, m.id));
+  const sel = useChatSelect(scope ? NO_SELECT : selState(roomId, m.id));
   const { ref: swipeRef, icon: swipeIcon, active: swiping, handlers: swipeHandlers } = useReplySwipe(mobile && sel === 0 && c.status === 'sent' && can(perms, 'SEND_MESSAGES'), reply);
   const sent = c.status === 'sent';
   // In the mode a click / tap anywhere on the row toggles it (Shift: a range); ⌘/Ctrl-click on
@@ -213,13 +225,57 @@ export const MessageRow = memo(function MessageRow({ c, meta, own, workspaceId, 
             className={cx(!!m.inlineKeyboard?.rows.length && !m.forward && c.status === 'sent' && 'mobile:self-start')}
           />
         ) : null}
-        <Bubble c={c} meta={meta} own={own} name={name} workspaceId={workspaceId} roomId={roomId} perms={perms} noPreview={noPreview} />
+        <Bubble c={c} meta={meta} own={own} name={name} workspaceId={workspaceId} roomId={roomId} perms={perms} noPreview={noPreview} taskKeys={taskKeys} />
         {swiping ? <ReplySwipeIcon icon={swipeIcon} /> : null}
       </div>
+      {threadsOn && !scope && sent ? <ThreadLine m={m} own={own} workspaceId={workspaceId} roomId={roomId} /> : null}
       {c.status === 'failed' ? <FailedLine c={c} workspaceId={workspaceId} roomId={roomId} /> : null}
     </div>
   );
 });
+
+const NO_SELECT = (): 0 => 0;
+
+/**
+ * Under a feed row (ADR-0192 §8): a root's thread strip, or on a reply also sent to the room the
+ * link «Ответ в треде» to its thread. Lined up with the bubble (past the avatar column).
+ */
+function ThreadLine({ m, own, workspaceId, roomId }: { m: Message; own: boolean; workspaceId: string; roomId: string }): ReactNode {
+  if (!m.thread && !m.threadRootId) return null;
+  return (
+    <div className={cx('flex min-w-0', own ? 'justify-end' : 'pl-12')}>
+      {m.thread ? (
+        <ThreadStrip workspaceId={workspaceId} roomId={roomId} rootId={m.id} thread={m.thread} own={own} />
+      ) : (
+        <BroadcastLink roomId={roomId} m={m} />
+      )}
+    </div>
+  );
+}
+
+/**
+ * «Ответ в треде» on a reply also sent to the room. Not for a thread whose root is at or before my
+ * «Удалить чат» mark in a DM (a broadcast forced into my feed, ADR-0192 §4 / S6): that thread is 404
+ * for me, so there is nowhere to go.
+ */
+function BroadcastLink({ roomId, m }: { roomId: string; m: Message }): ReactNode {
+  const rootCleared = useDms((s) => {
+    const mark = s.byRoom[roomId]?.clearedBefore;
+    return !!mark && m.threadRootId <= mark;
+  });
+  if (rootCleared) return null;
+  return (
+    <button
+      type="button"
+      data-testid="thread-broadcast-link"
+      onClick={() => openThread(roomId, m.threadRootId, m.id)}
+      className="mt-0.5 inline-flex items-center gap-1 rounded-[var(--radius-row)] px-1.5 text-caption text-muted hover:text-accent-text focus-visible:text-accent-text"
+    >
+      <MessagesSquare className="size-3.5" aria-hidden />
+      {t('thread.inThread')}
+    </button>
+  );
+}
 
 /** The round check at the row's left edge in the selection mode (the row itself is the click target). */
 function SelectBox({ on, own }: { on: boolean; own: boolean }): ReactNode {
@@ -456,8 +512,10 @@ function Bubble({
   roomId,
   perms,
   noPreview,
+  taskKeys,
 }: {
   noPreview?: boolean | undefined;
+  taskKeys?: TaskKeyRenderer | undefined;
   c: ChatMessage;
   meta: RowMeta;
   own: boolean;
@@ -498,13 +556,28 @@ function Bubble({
     pressedImage.current = e.target instanceof Element ? (e.target.closest('[data-drag-file]')?.getAttribute('data-drag-file') ?? null) : null;
   }, []);
   const [menuImageId, setMenuImageId] = useState<string | null>(null);
+  // «…из фрагмента» (CBF-312 stage 2): the selection inside this message, read once as the menu
+  // opens (menuSelection.ts) — the press remembers it before a right click can change it.
+  const bubbleRef = useRef<HTMLDivElement>(null);
+  const [fragment, setFragment] = useState('');
+  const onPress = useCallback(
+    (e: PointerEvent<HTMLDivElement>) => {
+      markPressedImage(e);
+      notePress(e);
+    },
+    [markPressedImage],
+  );
   const setBarMenu = bar.setMenu;
+  const content = m.content;
   const onMenuOpenChange = useCallback(
     (open: boolean) => {
-      if (open) setMenuImageId(pressedImage.current);
+      if (open) {
+        setMenuImageId(pressedImage.current);
+        setFragment(bubbleRef.current ? menuFragment(bubbleRef.current, content) : '');
+      }
       setBarMenu(open);
     },
-    [setBarMenu],
+    [setBarMenu, content],
   );
   const menuImage = images.find((f) => f.id === menuImageId) ?? (images.length === 1 ? images[0] : undefined);
   // Videos are full-bleed boxes like images; audio players and other files are rows (docs/08 «Медиа в чате»).
@@ -606,8 +679,8 @@ function Bubble({
         ) : null}
         {uploads.length ? <Uploads uploads={uploads} /> : null}
         {hasText ? (
-          <div className={cx(BUBBLE_TEXT, fwd ? 'pt-0.5' : 'pt-1.5')}>
-            {tabled ? <RichBody workspaceId={workspaceId} text={m.content} /> : <Markdown text={shown} mention={mention} highlight={highlight} />}
+          <div className={cx(BUBBLE_TEXT, fwd ? 'pt-0.5' : 'pt-1.5')} {...(tabled ? {} : MD_ROOT_ATTR)}>
+            {tabled ? <RichBody workspaceId={workspaceId} text={m.content} /> : <Markdown text={shown} mention={mention} highlight={highlight} taskKeys={taskKeys} />}
             {!link && !files.length && !m.reactions.length ? (
               // Reserve room for the time on the last line (it is drawn absolutely, Telegram-style).
               <span className="invisible ml-2 inline-flex select-none" aria-hidden>
@@ -661,8 +734,9 @@ function Bubble({
           tabIndex={bar.enabled ? 0 : undefined}
           role={bar.enabled ? 'article' : undefined}
           aria-label={bar.enabled ? `${name}, ${fmt.time(toDate(m.createdAt))}` : undefined}
+          ref={bubbleRef}
           {...bar.handlers}
-          onPointerDownCapture={markPressedImage}
+          onPointerDownCapture={onPress}
           onContextMenuCapture={markPressedImage}
         >
           {body}
@@ -676,7 +750,7 @@ function Bubble({
           ) : null}
         </div>
       </ContextMenu.Trigger>
-      <MessageMenu c={c} own={own} roomId={roomId} workspaceId={workspaceId} perms={perms} image={menuImage} />
+      <MessageMenu c={c} own={own} roomId={roomId} workspaceId={workspaceId} perms={perms} image={menuImage} fragment={fragment} />
     </ContextMenu.Root>
   );
 }
@@ -904,6 +978,10 @@ export function Tail({ own }: { own: boolean }): ReactNode {
 }
 
 function MetaInfo({ c, own, workspaceId, spacer = false }: { c: ChatMessage; own: boolean; workspaceId: string; spacer?: boolean }): ReactNode {
+  // No read receipts inside a thread nor on a reply outside the feed (ADR-0192 §6, §9): the room's
+  // marker says nothing of them. A reply also sent to the room is a feed message: ticks there.
+  const scope = useThreadScope();
+  const noTicks = !!scope || (!!c.msg.threadRootId && !c.msg.threadBroadcast);
   return (
     <TimeMeta at={toDate(c.msg.createdAt)} edited={!!c.msg.editedAt}>
       {own ? (
@@ -911,7 +989,7 @@ function MetaInfo({ c, own, workspaceId, spacer = false }: { c: ChatMessage; own
           <Clock3 className="size-3.5" aria-label={t('chat.statusPending')} />
         ) : c.status === 'failed' ? (
           <AlertCircle className="size-3.5 text-danger" aria-label={t('chat.failed')} />
-        ) : (
+        ) : noTicks ? null : (
           <Ticks roomId={c.msg.roomId} messageId={c.msg.id} workspaceId={workspaceId} spacer={spacer} />
         )
       ) : null}
@@ -953,9 +1031,15 @@ function ReactionChip({ roomId, workspaceId, m, emoji, count, me, canReact, onMe
 }
 
 function ReplyQuote({ roomId, workspaceId, replyToId, padTop }: { roomId: string; workspaceId: string; replyToId: string; padTop: boolean }): ReactNode {
-  const target = useMessages((s) => messageById(s, roomId, replyToId));
+  // In a thread (ADR-0192) the quoted message may be a reply only its window holds, or the root.
+  const scope = useThreadScope();
+  const inFeed = useMessages((s) => messageById(s, roomId, replyToId));
+  const inThread = useThreads((s) => (scope ? threadMessageById(s, scope, replyToId) : undefined));
+  const target = inFeed ?? inThread;
   const gone = useMessages((s) => !!s.gone[replyToId]);
-  const jump = useChatView((s) => s.requestJump);
+  const requestJump = useChatView((s) => s.requestJump);
+  // A thread's panel scrolls its own list: the jump is addressed to `room:root`.
+  const jump = useCallback((room: string, id: string) => requestJump(composerKey(room, scope && (inThread || !inFeed) ? scope : ''), id), [requestJump, scope, inThread, inFeed]);
   const sys = target ? systemPreview(target) : '';
   const parts = target && !sys ? previewPartsOf(workspaceId, target.content, 140) : [];
   const snippet = sys || (parts.length ? <PreviewRuns parts={parts} /> : target?.attachments.length ? t('chat.attachment') : '');
@@ -1163,7 +1247,7 @@ function FailedLine({ c, workspaceId, roomId }: { c: ChatMessage; workspaceId: s
           <RotateCw className="size-3" aria-hidden /> {t('common.retry')}
         </button>
       )}
-      <button type="button" className="hover:underline" onClick={() => dropFailed(roomId, c.key)}>
+      <button type="button" className="hover:underline" onClick={() => dropFailed(roomId, c.key, c.msg.threadRootId)}>
         {t('common.delete')}
       </button>
     </div>

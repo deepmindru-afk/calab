@@ -151,6 +151,8 @@ type App struct {
 	// CRR: the policy of automatic recording (ADR-0181); Conversations: mode A's pipeline.
 	CRR           *crr.Policy
 	Conversations *conversations.Service
+	// Threads: THREADS_ENABLED (ADR-0192) at run time; tests switch it.
+	Threads *messages.Flag
 	// Search: unified search (ADR-0062).
 	Search *search.Service
 	// Bots: bots and the Bot API (ADR-0031), with the webhook worker.
@@ -446,6 +448,9 @@ func New(d Deps) *App {
 	filesSvc.SetConverter(files.NewConverter(context.Background(), d.Config.FFmpegPath, d.Config.FFprobePath))
 	botSvc.SetAvatars(filesSvc)
 	recSvc.SetFiles(filesSvc)
+	threads := new(messages.Flag) // THREADS_ENABLED (ADR-0192), shared by the messages and the gateway
+	threads.Store(d.Config.ThreadsEnabled)
+	pushSvc.Threads = threads // addressed pushes of replies, the badge's unread threads (ADR-0192 §5)
 	hub := gateway.New(gateway.Config{
 		HeartbeatInterval:  d.Config.HeartbeatInterval,
 		MaxSessionsPerUser: d.Config.MaxDevicesPerUser,
@@ -455,6 +460,7 @@ func New(d Deps) *App {
 		CRR:                crrPolicy,
 		PlanContact:        d.Config.PlanContact(),
 		BillingSelfServe:   d.Config.Billing.Enabled && d.Config.Billing.SelfServe,
+		Threads:            threads,
 		MaxFileMB:          uint32(d.Config.MaxFileSizeMB), //nolint:gosec // config validates 1..MaxFileSizeCapMB
 		// One grace for every undecided identity check: calls (rtc) and gateway leases (ADR-0166).
 		IdentityTransientGrace: d.Config.IdentityTransientGrace,
@@ -535,9 +541,11 @@ func New(d Deps) *App {
 	msgHandlers := messages.NewHandlers(d.DB, pub, msgLimiter)
 	msgHandlers.BotLimiter = redisx.NewRateLimiter(d.Redis, "rl:bot:msg:", botMsgsPerMin, float64(botMsgsPerMin))
 	msgHandlers.Receipts = messages.NewReceipts(d.DB, pub, d.Redis)
+	msgHandlers.Threads = threads
 	boardSvc := boards.New(d.DB, pub, planSvc, filesSvc)
 	boardSvc.PublicURL = d.Config.PublicAppURL
-	boardSvc.Relay = botSvc // task notices relayed to the bots users chose (ADR-0090)
+	boardSvc.LinkOrigins = d.Config.AllowedOrigins() // task links in task texts (ADR-0194)
+	boardSvc.Relay = botSvc                          // task notices relayed to the bots users chose (ADR-0090)
 	boardSvc.FormReadLimit = redisx.NewRateLimiter(d.Redis, "rl:form-read:", 30, 30)
 	boardSvc.FormIPLimit = redisx.NewRateLimiter(d.Redis, "rl:form-ip:", 5, 5)
 	boardSvc.FormUserLimit = redisx.NewRateLimiter(d.Redis, "rl:form-user:", 10, 10)
@@ -554,6 +562,7 @@ func New(d Deps) *App {
 	msgHandlers.Routes(mux, private)
 	boardSvc.Routes(mux, private)
 	searchSvc := search.New(d.DB)
+	searchSvc.Threads = threads                                            // threads=1 (ADR-0192 §6)
 	searchSvc.Limit = redisx.NewRateLimiter(d.Redis, "rl:search:", 30, 60) // unified search (ADR-0062): 30 at once, one per second
 	// POST /api/conversations/search (ADR-0186 step 1): CRR_RAG, CRR_WORKSPACES.
 	searchSvc.RAG = convSvc.RAGOn
@@ -784,6 +793,7 @@ func New(d Deps) *App {
 	// MCP for bots (CBF-48): its tools call the routes above through the full chain (h) with
 	// the bot's own token, so a tool has exactly the bot's rights.
 	mcpHandler := mcp.New(buildinfo.Version)
+	mcpHandler.Threads = threads // ADR-0192 §7: the tools' thread arguments
 	// CBF-185/187: signed download and upload URLs of the tools (ADR-0158 addendum «files»): the
 	// token in the path is the credential; the handlers replay the app's REST call as the caller.
 	mcpHandler.URLKey, mcpHandler.Redis, mcpHandler.Origins = mcp.DeriveURLKey([]byte(d.Config.JWTSecret)), d.Redis, d.Config.AllowedOrigins()
@@ -813,7 +823,7 @@ func New(d Deps) *App {
 		events.Middleware, // one post-commit publish budget per request
 	)
 	mcpHandler.API = h
-	return &App{SSO: rp, Directory: ds, OAuth: op, Handler: h, Auth: authSvc, Gateway: hub, Files: filesSvc, Guests: guestSvc, RTC: rtcSvc, Plans: planSvc, Mail: mailSvc,
+	return &App{Threads: threads, SSO: rp, Directory: ds, OAuth: op, Handler: h, Auth: authSvc, Gateway: hub, Files: filesSvc, Guests: guestSvc, RTC: rtcSvc, Plans: planSvc, Mail: mailSvc,
 		Recording: recSvc, CRR: crrPolicy, Conversations: convSvc, Search: searchSvc, Bots: botSvc, Birthdays: bdSvc, Achievements: achSvc, Calls: callSvc, Push: pushSvc, Calendar: calSvc, CalDAV: cdSvc, Boards: boardSvc, BoardWebhooks: boardHooks, Disk: diskSvc, Office: officeSvc, Wiki: wikiSvc, Canvas: canvasSvc, Rooms: roomHandlers, SIP: sipSvc, IVR: ivrHub, SIPReg: sipregHub, billing: billingRT, metrika: metrikaSvc, redis: d.Redis, identityDB: d.DB, Routes: mux.patterns,
 		dueTZ: boards.DueZone(d.Config.TasksDueTZ), Mailbox: mailboxSvc}
 }

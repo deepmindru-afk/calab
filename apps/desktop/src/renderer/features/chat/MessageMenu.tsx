@@ -1,6 +1,6 @@
 import { RoomType, type FileMeta, type PermissionBits } from '@calaba/protocol';
 import * as ContextMenu from '../../components/radix/context-menu';
-import { CheckCheck, CheckSquare, ChevronDown, Copy, CornerUpLeft, Download, Flag, Forward, Link2, ListPlus, Pencil, Pin, PinOff, Trash2 } from 'lucide-react';
+import { Bell, BellOff, CalendarPlus, CheckCheck, CheckSquare, ChevronDown, Copy, CornerUpLeft, Download, Flag, Forward, Link2, ListPlus, MessagesSquare, Pencil, Pin, PinOff, Trash2 } from 'lucide-react';
 import { useState, type ReactNode } from 'react';
 import { TICKS_READ, useReadReceipt } from '../../stores/readReceipts';
 import { ReadersList } from './ReadReceipts';
@@ -13,10 +13,8 @@ import { deleteMessage, setEmbedsHidden, setPinned, toggleReaction } from '../..
 import { openForward } from '../../services/forward';
 import { platform } from '../../platform';
 import { useRooms } from '../../stores/rooms';
-import { useBoards, workspaceBoards } from '../../stores/boards';
-import { useBoardsUi } from '../../stores/boardsUi';
-import { boardForMessage } from '../boards/CreateTaskDialog';
-import { CREATE_TASKS, hasBit } from '../boards/model';
+import { createTaskFromMessage, messageMenuActions, scheduleFromMessage } from '../../services/fromMessage';
+import { fromMessageLabels } from '../../lib/fromMessage';
 import type { ChatMessage } from '../../stores/messages';
 import { toast } from '../../stores/toasts';
 import { useUi } from '../../stores/ui';
@@ -24,6 +22,9 @@ import { myBotIds } from '../../stores/bots';
 import { useSession } from '../../stores/session';
 import { useChatView } from './chatView';
 import { useChatSelect } from './chatSelect';
+import { composerKey, mayStartThread, useThreadScope } from './thread/scope';
+import { followsThread, openThread, setThreadSubscription } from '../../services/threads';
+import { copyMessageLink } from '../../services/messageLink';
 import { QUICK_REACTIONS } from './emoji';
 import { canToggleReaction } from './reactionLimit';
 import { mayEditMessage } from './editable';
@@ -61,13 +62,39 @@ function downloadImage(f: FileMeta): void {
   );
 }
 
-/** Right click / long press on a bubble (docs/09 #38); also «Ещё…» of the hover bar (MessageActions.tsx). */
-export function MessageMenu({ c, own, roomId, workspaceId, perms, image }: { c: ChatMessage; own: boolean; roomId: string; workspaceId: string; perms: PermissionBits; image?: FileMeta }): ReactNode {
+/**
+ * Right click / long press on a bubble (docs/09 #38); also «Ещё…» of the hover bar (MessageActions.tsx).
+ * `fragment`: the text selected inside this message when the menu opened, as markdown
+ * (menuSelection.ts); '' = the whole message.
+ */
+export function MessageMenu({
+  c,
+  own,
+  roomId,
+  workspaceId,
+  perms,
+  image,
+  fragment = '',
+}: {
+  c: ChatMessage;
+  own: boolean;
+  roomId: string;
+  workspaceId: string;
+  perms: PermissionBits;
+  image?: FileMeta;
+  fragment?: string;
+}): ReactNode {
   const m = c.msg;
   const canSend = can(perms, 'SEND_MESSAGES');
   const canManage = can(perms, 'MANAGE_MESSAGES');
   // Pinning: MANAGE_MESSAGES, or either participant of a DM (docs/04).
-  const canPin = mayPin(perms, useRooms.getState().byId[roomId]);
+  // A thread's reply is never pinned (ADR-0192: 422); inside a thread there is no pin at all.
+  const scope = useThreadScope();
+  const room = useRooms.getState().byId[roomId];
+  const canPin = !scope && !m.threadRootId && mayPin(perms, room);
+  const startThread = !scope && useSession.getState().threadsEnabled && mayStartThread(m, c.status === 'sent', room);
+  // ADR-0192 §2: the root of a live thread — «Включить / выключить уведомления об ответах» (read once: the menu renders only open).
+  const follow = !scope && !!m.thread && useSession.getState().threadsEnabled ? followsThread(m.id, m.thread.subscribed) : null;
   const canDelete = own || canManage;
   const pinned = !!m.pinnedAt;
   // A hidden link preview can be brought back by whoever may hide it (the menu renders only open).
@@ -78,13 +105,13 @@ export function MessageMenu({ c, own, roomId, workspaceId, perms, image }: { c: 
     void navigator.clipboard.writeText(text).then(() => toast.success(t('chat.copied')));
   };
   const remove = async (): Promise<void> => {
-    if (await confirmAction(t('chat.deleteTitle'), t('chat.deleteText'), t('common.delete'))) await deleteMessage(roomId, m.id);
+    if (await confirmAction(t('chat.deleteTitle'), t('chat.deleteText'), t('common.delete'))) await deleteMessage(roomId, m.id, m.threadRootId);
   };
 
   return (
     <ContextMenu.Portal>
       <ContextMenu.Content className={menuBox} aria-label={t('chat.menu')} collisionPadding={menuPadding()}>
-        {own && c.status === 'sent' ? <ReadByItem roomId={roomId} messageId={m.id} workspaceId={workspaceId} /> : null}
+        {own && c.status === 'sent' && !scope && (!m.threadRootId || m.threadBroadcast) ? <ReadByItem roomId={roomId} messageId={m.id} workspaceId={workspaceId} /> : null}
         {canSend ? (
           <>
             {/* Phone card (≤ 360 px): eight 44 px targets edge to edge; the narrowest phones (card < 352 px) drop the last one. */}
@@ -115,14 +142,31 @@ export function MessageMenu({ c, own, roomId, workspaceId, perms, image }: { c: 
               })}
             </div>
             <ContextMenu.Separator className="mx-1 my-1 h-px bg-line" />
-            <ContextMenu.Item className={menuItem} onSelect={() => useUi.getState().setReply(roomId, m.id)}>
+            <ContextMenu.Item className={menuItem} onSelect={() => useUi.getState().setReply(composerKey(roomId, scope), m.id)}>
               <CornerUpLeft className="size-4" aria-hidden /> {t('chat.reply')}
             </ContextMenu.Item>
+            {startThread ? (
+              <ContextMenu.Item className={menuItem} onSelect={() => openThread(roomId, m.id)} data-testid="message-thread">
+                <MessagesSquare className="size-4" aria-hidden /> {t('thread.reply')}
+              </ContextMenu.Item>
+            ) : null}
           </>
+        ) : null}
+        {follow !== null ? (
+          <ContextMenu.Item className={menuItem} onSelect={() => void setThreadSubscription(roomId, m.id, !follow)} data-testid="message-thread-follow">
+            {follow ? <BellOff className="size-4" aria-hidden /> : <Bell className="size-4" aria-hidden />} {t(follow ? 'thread.unfollow' : 'thread.follow')}
+          </ContextMenu.Item>
         ) : null}
         {m.content ? (
           <ContextMenu.Item className={menuItem} onSelect={copy}>
             <Copy className="size-4" aria-hidden /> {t('chat.copy')}
+          </ContextMenu.Item>
+        ) : null}
+        {c.status === 'sent' && room && room.type !== RoomType.TASK && useSession.getState().threadsEnabled ? (
+          // /m/<room>/<message>; a thread reply through its thread (ADR-0192 §3, services/messageLink.ts).
+          // Part of the threads' interface: nothing of it shows before READY.threads_enabled (the plan).
+          <ContextMenu.Item className={menuItem} onSelect={() => copyMessageLink(m)} data-testid="message-copy-link">
+            <Link2 className="size-4" aria-hidden /> {t('chat.copyLink')}
           </ContextMenu.Item>
         ) : null}
         {image ? (
@@ -133,12 +177,12 @@ export function MessageMenu({ c, own, roomId, workspaceId, perms, image }: { c: 
         <ContextMenu.Item className={menuItem} onSelect={() => openForward(roomId, m.id)} data-testid="message-forward">
           <Forward className="size-4" aria-hidden /> {t('chat.forward')}
         </ContextMenu.Item>
-        {c.status === 'sent' ? (
+        {c.status === 'sent' && !scope ? (
           <ContextMenu.Item className={menuItem} onSelect={() => useChatSelect.getState().start(roomId, m.id)} data-testid="message-select">
             <CheckSquare className="size-4" aria-hidden /> {t('chat.select')}
           </ContextMenu.Item>
         ) : null}
-        {m.content && c.status === 'sent' ? <CreateTaskItem roomId={roomId} messageId={m.id} text={m.content} /> : null}
+        <FromMessageItems c={c} own={own} canPost={canSend} fragment={fragment} />
         {canPin ? (
           <ContextMenu.Item className={menuItem} onSelect={() => void setPinned(m, !pinned)}>
             {pinned ? <PinOff className="size-4" aria-hidden /> : <Pin className="size-4" aria-hidden />}
@@ -150,7 +194,7 @@ export function MessageMenu({ c, own, roomId, workspaceId, perms, image }: { c: 
             <Link2 className="size-4" aria-hidden /> {t('chat.embedShow')}
           </ContextMenu.Item>
         ) : null}
-        <EditItem c={c} own={own} />
+        <EditItem c={c} own={own} place={scope ? composerKey(roomId, scope) : null} />
         {!own && m.authorId && !m.system && c.status === 'sent' ? (
           <ContextMenu.Item className={menuItem} onSelect={() => openReport(m.authorId, useRooms.getState().byId[roomId]?.workspaceId ?? '', m.id)} data-testid="message-report">
             <Flag className="size-4" aria-hidden /> {t('report.action')}
@@ -177,11 +221,11 @@ export function MessageMenu({ c, own, roomId, workspaceId, perms, image }: { c: 
  * «Изменить»: my message or my own bot's (ADR-0162). Mounted only while the menu is open, so the
  * owned bots are read once from the store — no subscription in every feed row.
  */
-function EditItem({ c, own }: { c: ChatMessage; own: boolean }): ReactNode {
+function EditItem({ c, own, place }: { c: ChatMessage; own: boolean; place: string | null }): ReactNode {
   const me = useSession.getState().me?.user?.id ?? '';
   if (!mayEditMessage(c.msg, own, me, myBotIds())) return null;
   return (
-    <ContextMenu.Item className={menuItem} onSelect={() => useUi.getState().setEditing(c.key)} data-testid="message-edit">
+    <ContextMenu.Item className={menuItem} onSelect={() => useUi.getState().setEditing(c.key, place)} data-testid="message-edit">
       <Pencil className="size-4" aria-hidden /> {t('chat.edit')}
     </ContextMenu.Item>
   );
@@ -217,24 +261,30 @@ function ReadByItem({ roomId, messageId, workspaceId }: { roomId: string; messag
 }
 
 /**
- * «Создать задачу» (ADR-0042 §5): a workspace room's message → the create dialog with its first
- * line as the title and `from_message_id` (the server adds the quote and the link). Shown when
- * the viewer may create tasks on some board of the room's workspace.
+ * «Создать задачу» (ADR-0042 §5) and «Назначить встречу» (CBF-312, ADR-0195): the standard forms,
+ * prefilled from the message (services/fromMessage.ts). Mounted only while the menu is open: the
+ * rules read the stores once here, never in a feed row. `canPost`: the task's card may be posted
+ * back into this chat (SEND_MESSAGES; the server checks it again).
  */
-function CreateTaskItem({ roomId, messageId, text }: { roomId: string; messageId: string; text: string }): ReactNode {
-  const wsId = useRooms((s) => {
-    const r = s.byId[roomId];
-    return r && r.type !== RoomType.TASK ? r.workspaceId : '';
-  });
-  const can = useBoards((s) => (wsId ? workspaceBoards(s.boards, wsId).some((b) => hasBit(b.permissions, CREATE_TASKS)) : false));
-  if (!can) return null;
+function FromMessageItems({ c, own, canPost, fragment }: { c: ChatMessage; own: boolean; canPost: boolean; fragment: string }): ReactNode {
+  const m = c.msg;
+  const show = messageMenuActions(m, c.status === 'sent', own);
+  if (!show.task && !show.meeting) return null;
+  // Stage 2: text selected inside the message → the same two forms with only that text.
+  const part = fragment || undefined;
+  const labels = fromMessageLabels(!!part);
   return (
-    <ContextMenu.Item
-      className={menuItem}
-      onSelect={() => useBoardsUi.getState().openCreate({ boardId: boardForMessage(wsId), fromMessage: { id: messageId, text } })}
-      data-testid="message-create-task"
-    >
-      <ListPlus className="size-4" aria-hidden /> {t('boards.fromMessage')}
-    </ContextMenu.Item>
+    <>
+      {show.task ? (
+        <ContextMenu.Item className={menuItem} onSelect={() => createTaskFromMessage(m, canPost, part)} data-testid="message-create-task" data-fragment={part ? '' : undefined}>
+          <ListPlus className="size-4" aria-hidden /> {t(labels.task)}
+        </ContextMenu.Item>
+      ) : null}
+      {show.meeting ? (
+        <ContextMenu.Item className={menuItem} onSelect={() => void scheduleFromMessage(m, part)} data-testid="message-schedule" data-fragment={part ? '' : undefined}>
+          <CalendarPlus className="size-4" aria-hidden /> {t(labels.meeting)}
+        </ContextMenu.Item>
+      ) : null}
+    </>
   );
 }

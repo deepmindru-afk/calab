@@ -23,6 +23,7 @@ import { MemberAvatar } from './menus';
 import { hasBit, mayEditTask, CREATE_TASKS, MANAGE_BOARD } from './model';
 import { Activity, ArchivedBanner, CommentBox, DescriptionEditor, FilesJump, Prop, SubtaskOfLine, TaskFiles, Properties, Relations, Subtasks, TaskMoreMenu, TitleEditor, lacksFiles, useMoveTargets, useRefetchLostFiles, valueBtn } from './TaskPanel';
 import { TaskDates } from './TaskDates';
+import { TaskKeyJump } from './TaskKeyJump';
 import { TaskMilestones } from './TaskMilestones';
 import { boardOrder, keepOrder, positionOf, stepTask, taskNav } from './taskOrder';
 import { useDisabledFeatures, useMatchCtx, useViewKind } from './useBoardView';
@@ -213,9 +214,7 @@ const TaskBar = memo(function TaskBar({ task, boardId, workspaceId, order }: { t
         </>
       ) : null}
       <ChevronRight className="size-3.5 shrink-0 text-faint" aria-hidden />
-      <button type="button" onClick={() => copyTaskLink(task.key)} className={cx(crumb, 'font-medium tabular-nums text-fg')} title={t('boards.copyLink')} data-testid="panel-key">
-        {task.key}
-      </button>
+      <TaskKeyJump taskKey={task.key} workspaceId={workspaceId} className={cx(crumb, 'font-medium tabular-nums text-fg')} />
       {/* The long search path takes the room; the title is right below in the card anyway. */}
       {searchFrom ? null : (
         <span className="min-w-0 shrink-[3] truncate px-1 text-control text-muted" data-testid="panel-title">
@@ -281,7 +280,7 @@ const TaskBody = memo(function TaskBody({ task }: { task: Task }): ReactNode {
               <TaskDates id={task.id} />
               <DescriptionEditor task={task} canEdit={canEdit} attachments={on(BoardFeature.ATTACHMENTS)} />
               {on(BoardFeature.ATTACHMENTS) ? <TaskFiles task={task} canEdit={canEdit} /> : null}
-              {on(BoardFeature.GIT_LINKS) ? <GitSection taskId={task.id} /> : null}
+              {on(BoardFeature.GIT_LINKS) ? <GitSection taskId={task.id} canEdit={canEdit} /> : null}
               {on(BoardFeature.SUBTASKS) ? <Subtasks task={task} ids={subtasks ?? NONE} canCreate={hasBit(perms, CREATE_TASKS) && !scoped} canEdit={canEdit} /> : null}
               {on(BoardFeature.CHECKLISTS) ? <Checklists taskId={task.id} workspaceId={task.workspaceId} canEdit={canEdit} subtasks={on(BoardFeature.SUBTASKS) && !task.parentId} /> : null}
               {on(BoardFeature.MILESTONES) && !task.parentId ? <TaskMilestones taskId={task.id} canEdit={canEdit} /> : null}
@@ -335,7 +334,7 @@ const TaskBody = memo(function TaskBody({ task }: { task: Task }): ReactNode {
           </IconButton>
         </div>
         {/* PR / MR first (docs/08): their own subscriber, nothing when the task has none. */}
-        {on(BoardFeature.GIT_LINKS) ? <PrSection taskId={task.id} /> : null}
+        {on(BoardFeature.GIT_LINKS) ? <PrSection taskId={task.id} canEdit={canEdit} /> : null}
         <div className="flex flex-col gap-0.5">
           <Properties task={task} canEdit={canEdit} perms={perms} scoped={scoped} disabled={disabled} bare />
           <BoardProp task={task} perms={perms} scoped={scoped} />

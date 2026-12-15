@@ -62,6 +62,7 @@ import { ruAi } from './ai';
 import { ruSmartTask } from './smartTask';
 import { ruTaskSearch } from './taskSearch';
 import { ruWebApps } from './webapps';
+import { ruThreads } from './threads';
 
 /** Russian UI strings. Keys are flat, dotted; `{param}` placeholders. Area files are merged in. */
 export const ru = {
@@ -87,6 +88,7 @@ export const ru = {
   ...ruSmartTask,
   ...ruTaskSearch,
   ...ruWebApps,
+  ...ruThreads,
   ...ruDm,
   ...ruNotes,
   ...ruSearch,
@@ -325,6 +327,13 @@ export const ru = {
   'roomMenu.settings': 'Настройки',
   'room.settingsTitle': 'Комната: {name}',
   'room.tabPerms': 'Права',
+  'room.access.whoPublic': 'Менять доступ могут владелец пространства, администраторы и те, у кого есть право «Управлять комнатой»',
+  'room.access.whoPrivate': 'Менять доступ могут те, кому в этой комнате дали право «Управлять комнатой», — обычно её автор',
+  'room.access.privateRead': 'Комнату видят только автор и те, кого добавили в «Доступе», — даже администраторы нет',
+  'room.access.noRules': 'Особых правил нет — действуют права ролей пространства',
+  'room.access.restFooter': 'Остальные права — как у роли в пространстве',
+  'room.accessOpen': 'Доступ к комнате',
+  'roomMenu.access': 'Доступ',
   'room.mediaText': '«Как в пространстве» — действует настройка пространства.',
   'room.markRead': 'Отметить прочитанным',
   'room.swipeRead': 'Прочитано',

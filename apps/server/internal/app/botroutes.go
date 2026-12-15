@@ -246,7 +246,11 @@ var botRouteGroups = []botRouteGroup{
 	{access: botAllow, why: "messages, DMs (members of shared workspaces, unless blocked), files and search by VIEW_ROOM / SEND_MESSAGES / MANAGE_MESSAGES (ADR-0033, ADR-0062)", routes: []string{
 		"GET /api/rooms/{id}/messages",
 		"GET /api/rooms/{id}/messages/{messageId}",
-		"GET /api/rooms/{id}/messages/{messageId}/readers", // the author only (ADR-0140)
+		"GET /api/rooms/{id}/messages/{messageId}/readers",  // the author only (ADR-0140)
+		"GET /api/rooms/{id}/threads/{rootId}",              // ADR-0192 §7
+		"PUT /api/rooms/{id}/threads/{rootId}/read",         // the bot's own read marker (ADR-0192 §2)
+		"PUT /api/rooms/{id}/threads/{rootId}/subscription", // the bot's own subscription
+		"GET /api/me/threads",                               // the threads the bot follows, in rooms it sees
 		"POST /api/rooms/{id}/messages",
 		"POST /api/rooms/{id}/messages/{mid}/forward",
 		"PATCH /api/messages/{id}",
@@ -369,6 +373,7 @@ var botRouteGroups = []botRouteGroup{
 		"PUT /api/tasks/{id}/approvers",
 		"PUT /api/tasks/{id}/relations",
 		"DELETE /api/tasks/{id}/relations",
+		"DELETE /api/tasks/{id}/git-links/{link}",
 		"PUT /api/tasks/{id}/subscription",
 		"PUT /api/tasks/{id}/watchers",
 		"DELETE /api/tasks/{id}/watchers",
@@ -376,6 +381,7 @@ var botRouteGroups = []botRouteGroup{
 		"GET /api/tasks/{id}/activity",
 		"GET /api/tasks/{id}/status-spans",
 		"GET /api/tasks/{id}/mention-access",
+		"GET /api/tasks/{id}/keys",
 		"GET /api/t/{key}",
 		"GET /api/workspaces/{id}/board-categories",
 		"POST /api/workspaces/{id}/board-categories",
@@ -851,6 +857,7 @@ var botRouteGroups = []botRouteGroup{
 		"GET /api/workspaces/{id}/members/birthdays",
 		"PATCH /api/workspaces/{id}/members/{userId}/birthday",
 		"GET /api/me/events/today",
+		"GET /api/me/events/by-uid",
 		"POST /api/me/calendar-widget",
 		"GET /api/me/caldav",
 		"POST /api/me/caldav",

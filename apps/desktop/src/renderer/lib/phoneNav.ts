@@ -83,6 +83,10 @@ export type PhoneScreen =
   | { kind: 'room'; ws: string; room: string }
   | { kind: 'dm'; room: string }
   | { kind: 'members'; ws: string; room: string }
+  /** A message thread (ADR-0192 §8) over its chat; mirrors `useUi.thread`. */
+  | { kind: 'thread'; room: string; root: string }
+  /** «Треды» of a scope (a workspace id, or HOME): the followed threads (ADR-0192 §8); mirrors `useUi.threadsList`. */
+  | { kind: 'threads'; ws: string }
   | { kind: 'search' }
   | { kind: 'event'; key: string }
   | { kind: 'findTime' }
@@ -105,6 +109,8 @@ export type PhoneScreen =
   | { kind: 'telContactEdit'; contactId: string }
   /** «Набор»: the dial pad (the FAB). */
   | { kind: 'telDial' }
+  /** «Сейчас» (CBF-314 R3): the board of live calls, from «Звонки» → «Сейчас: N»; the workspace is the open one. */
+  | { kind: 'telLive' }
   /**
    * «Телефония → Настройки» (ADR-0137 §7, T5): `page` 'list' = the drill-down list, a settings page
    * id (features/telephony/settings/pages.ts), or a form: 'ext:<id>' / 'group:<id>' / 'menu:<id>' ('new' = a new one).
@@ -151,9 +157,12 @@ export function sameScreen(a: PhoneScreen, b: PhoneScreen): boolean {
     case 'dm':
     case 'archived':
       return a.room === (b as typeof a).room;
+    case 'thread':
+      return a.room === (b as typeof a).room && a.root === (b as typeof a).root;
     case 'event':
       return a.key === (b as typeof a).key;
     case 'board':
+    case 'threads':
       return a.ws === (b as typeof a).ws;
     case 'task':
       return a.id === (b as typeof a).id;
@@ -175,6 +184,7 @@ export function sameScreen(a: PhoneScreen, b: PhoneScreen): boolean {
     case 'telContactEdit':
       return a.contactId === (b as typeof a).contactId;
     case 'telDial':
+    case 'telLive':
       return true;
     case 'search':
     case 'findTime':

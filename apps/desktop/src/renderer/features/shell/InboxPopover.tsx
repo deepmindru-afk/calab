@@ -11,16 +11,15 @@ import { fmt, toDate } from '../../lib/format';
 import { systemPreview } from '../../lib/recording';
 import { noticeText } from '../../services/boards';
 import { openTaskOrTab } from '../../services/taskTab';
-import { dismissInboxItem, loadMentions, markReadUpTo, readAllInboxTasks } from '../../services/mentions';
+import { dismissInboxItem, loadMentions, openInboxMention, readAllInboxTasks } from '../../services/mentions';
 import { markPageRead, openWikiLink } from '../../services/wiki';
 import { useBoards } from '../../stores/boards';
 import { useInbox } from '../../stores/inbox';
-import { inboxBadgeCount, inboxRows, taskUnread, unreadInboxItems, unreadNoticeCount, unreadWikiCount, type InboxRow } from '../../stores/inboxUnread';
+import { inboxBadgeCount, inboxRows, taskUnread, unreadInboxItems, unreadNoticeCount, unreadWikiCount, type InboxRow, type ThreadMarkers } from '../../stores/inboxUnread';
 import { idAfter, isVoice, useRooms } from '../../stores/rooms';
 import { useSession } from '../../stores/session';
-import { useUi } from '../../stores/ui';
+import { useThreads } from '../../stores/threads';
 import { useMemberName, useWorkspaces } from '../../stores/workspaces';
-import { useChatView } from '../chat/chatView';
 import { usePreviewText } from '../chat/mentionText';
 import { popoverBox } from './menu';
 
@@ -68,6 +67,16 @@ export function InboxButton(): ReactNode {
   );
 }
 
+/**
+ * The thread read markers of the inbox's mentions in replies outside the feed (ADR-0192): re-renders
+ * only when one of those markers moves, not on every thread state change.
+ */
+function useInboxThreadMarkers(items: readonly Message[]): ThreadMarkers {
+  const roots = useMemo(() => [...new Set(items.filter((m) => m.threadRootId && !m.threadBroadcast).map((m) => m.threadRootId))], [items]);
+  const marks = useThreads(useShallow((s) => roots.map((r) => s.state[r]?.lastReadReplyId ?? '')));
+  return useMemo(() => Object.fromEntries(roots.map((r, i) => [r, { lastReadReplyId: marks[i] ?? '' }])), [roots, marks]);
+}
+
 /** The badge count: chat mentions plus unread task and wiki notices (they count like mentions, bug #146). */
 function useInboxTotal(): number {
   const items = useInbox((s) => s.items);
@@ -75,7 +84,8 @@ function useInboxTotal(): number {
   const hasMore = useInbox((s) => s.hasMore);
   const notices = useInbox((s) => s.notices);
   const wiki = useInbox((s) => s.wiki);
-  const chats = useRooms((s) => inboxBadgeCount({ items, loaded, hasMore }, s.readState, s.mentions, s.byId));
+  const threads = useInboxThreadMarkers(items);
+  const chats = useRooms((s) => inboxBadgeCount({ items, loaded, hasMore }, s.readState, s.mentions, s.byId, threads));
   const tasks = useBoards((s) => unreadNoticeCount(notices, s.unread));
   return chats + tasks + unreadWikiCount(wiki);
 }
@@ -99,7 +109,8 @@ function InboxList(): ReactNode {
   );
   const tasks = useWorkspaces(useShallow((s) => notices.filter((e) => !!s.byId[e.workspaceId])));
   const pages = useWorkspaces(useShallow((s) => wikiAll.filter((e) => !!s.byId[e.workspaceId])));
-  const unread = useRooms(useShallow((s) => unreadInboxItems(mentions, s.readState)));
+  const threads = useInboxThreadMarkers(mentions);
+  const unread = useRooms(useShallow((s) => unreadInboxItems(mentions, s.readState, undefined, threads)));
   const unreadTasks = useBoards((s) => unreadNoticeCount(tasks, s.unread));
   const unreadOnly = useInbox((s) => s.unreadOnly);
   const allRows = useMemo(() => inboxRows(mentions, tasks, pages), [mentions, tasks, pages]);
@@ -190,7 +201,11 @@ const ROW_BTN = 'flex w-full items-start gap-2.5 rounded-[var(--radius-row)] py-
 
 const InboxItem = memo(function InboxItem({ m }: { m: Message }): ReactNode {
   const room = useRooms((s) => s.byId[m.roomId]);
-  const unread = useRooms((s) => idAfter(m.id, s.readState[m.roomId]));
+  // A mention in a reply outside the feed (ADR-0192): read by its thread's marker too.
+  const roomUnread = useRooms((s) => idAfter(m.id, s.readState[m.roomId]));
+  const inThread = !!m.threadRootId && !m.threadBroadcast;
+  const threadUnread = useThreads((s) => !inThread || idAfter(m.id, s.state[m.threadRootId]?.lastReadReplyId));
+  const unread = roomUnread && threadUnread;
   const wsId = room?.workspaceId ?? null;
   const wsName = useWorkspaces((s) => (wsId ? s.byId[wsId]?.ws.name : undefined));
   const author = useMemberName(wsId, m.authorId);
@@ -198,7 +213,6 @@ const InboxItem = memo(function InboxItem({ m }: { m: Message }): ReactNode {
   // Re-renders on nickname changes of mentioned people only.
   const preview = usePreviewText(wsId, m.content);
   const text = systemPreview(m) || preview || t('chat.attachment');
-  const openRoom = useUi((s) => s.openRoom);
   const dismiss = useCallback(() => void dismissInboxItem({ m }), [m]);
   if (!room) return null;
   const Icon = isVoice(room) ? Volume2 : Hash;
@@ -208,12 +222,8 @@ const InboxItem = memo(function InboxItem({ m }: { m: Message }): ReactNode {
       <Popover.Close asChild>
         <button
           type="button"
-          onClick={() => {
-            // Opening the message reads it: the marker moves to it.
-            markReadUpTo(m.roomId, m.id);
-            openRoom(room.workspaceId, room.id);
-            useChatView.getState().requestJump(room.id, m.id);
-          }}
+          // Opening reads it: the room's marker, or — a reply outside the feed — its thread's panel (ADR-0192).
+          onClick={() => openInboxMention(m)}
           className={ROW_BTN}
         >
           <Avatar userId={m.authorId} name={author} fileId={avatar || undefined} size={28} />

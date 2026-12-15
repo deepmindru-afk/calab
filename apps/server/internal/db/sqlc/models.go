@@ -436,7 +436,6 @@ type BoardFavoriteFolder struct {
 	WorkspaceID uuid.UUID
 	Name        string
 	Position    int32
-	TopLevel    bool
 	CreatedAt   time.Time
 }
 
@@ -521,7 +520,6 @@ type BoardPlacement struct {
 	UserID     uuid.UUID
 	BoardID    uuid.UUID
 	CategoryID *uuid.UUID
-	FolderID   *uuid.UUID
 	Position   int32
 	CreatedAt  time.Time
 }
@@ -1163,6 +1161,7 @@ type Event struct {
 	TempRoomRetryAt *time.Time
 	SeriesID        *uuid.UUID
 	RecurrenceAt    *time.Time
+	IcalUid         *string
 }
 
 type EventAttendee struct {
@@ -1400,6 +1399,8 @@ type Message struct {
 	KeyboardRevision int64
 	ViaBotID         *uuid.UUID
 	Via              *string
+	ThreadRootID     *uuid.UUID
+	ThreadBroadcast  bool
 }
 
 type MessageAttachment struct {
@@ -1425,9 +1426,10 @@ type MessageInteraction struct {
 }
 
 type MessageMention struct {
-	UserID    uuid.UUID
-	MessageID uuid.UUID
-	RoomID    uuid.UUID
+	UserID       uuid.UUID
+	MessageID    uuid.UUID
+	RoomID       uuid.UUID
+	ThreadRootID *uuid.UUID
 }
 
 type MessageReaction struct {
@@ -1435,6 +1437,16 @@ type MessageReaction struct {
 	UserID    uuid.UUID
 	Emoji     string
 	CreatedAt time.Time
+}
+
+type MessageThread struct {
+	RootID       uuid.UUID
+	RoomID       uuid.UUID
+	ReplyCount   int32
+	LastReplyID  uuid.UUID
+	LastReplyAt  time.Time
+	Participants []uuid.UUID
+	RootDeleted  bool
 }
 
 type MetrikaConversion struct {
@@ -2250,11 +2262,30 @@ type TaskGitLink struct {
 	ChangedFiles *int32
 	Additions    *int32
 	Deletions    *int32
+	Mention      bool
+}
+
+type TaskGitLinkDismissal struct {
+	TaskID    uuid.UUID
+	Kind      string
+	Provider  string
+	Repo      string
+	Ref       string
+	CreatedBy *uuid.UUID
+	CreatedAt time.Time
 }
 
 type TaskLabel struct {
 	TaskID  uuid.UUID
 	LabelID uuid.UUID
+}
+
+type TaskMention struct {
+	TaskID    uuid.UUID
+	SourceID  uuid.UUID
+	TargetID  uuid.UUID
+	CreatedBy *uuid.UUID
+	CreatedAt time.Time
 }
 
 type TaskMilestone struct {
@@ -2320,6 +2351,16 @@ type TaskSubscriber struct {
 	SeenAt     *time.Time
 	Watcher    bool
 	OpenedAt   *time.Time
+}
+
+type ThreadSubscription struct {
+	UserID     uuid.UUID
+	RootID     uuid.UUID
+	RoomID     uuid.UUID
+	Subscribed bool
+	LastReadID *uuid.UUID
+	Unread     bool
+	Mentioned  bool
 }
 
 type User struct {

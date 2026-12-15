@@ -8,7 +8,7 @@ import { CODE_FIXTURE, IDS, MOCK_GPTUNNEL_CODE, MOCK_GPTUNNEL_WEB, MOCK_RECOVERY
 import { MEMBER_BOARD_BITS } from '../e2e-support/mock-boards';
 import { encodePng } from '../e2e-support/png';
 import { expect, test } from './app';
-import { NOW, checkpoint, expectAssigneeStacks, expectToolbarHeights, joinVoice, login, seedAssigneeCounts, seedBotAuthoredTask, seedDays, seedLabelOverflow, seedRecentNotices, seedReleases, seedRichComments, seedStatusSpans, seedSubtasks, seedTaskDocs, seedTaskFiles, seedTaskPrs, seedViaMcp, settle } from './harness';
+import { NOW, checkpoint, expectAssigneeStacks, expectToolbarHeights, joinVoice, login, seedAssigneeCounts, seedBotAuthoredTask, seedDays, seedLabelOverflow, seedRecentNotices, seedReleases, seedRichComments, seedStatusSpans, seedSubtasks, seedTaskDocs, seedTaskFiles, seedTaskPrs, seedViaMcp, settle, type Shot } from './harness';
 import { DAY, seedDay } from './calendarWeb';
 import { startPublisher } from './publisher';
 
@@ -56,6 +56,7 @@ const KEY = new Set([
   'chat-inline-buttons',
   'sidebar-drag',
   'chat-hover-actions',
+  'chat-search', // CBF-258 S5: a thread reply in the room's search, ⌘K and the results panel
   'chat-hover-actions-bounds',
   'tooltip-lazy',
   'chat-context-menu',
@@ -127,6 +128,7 @@ const KEY = new Set([
   'update-bar',
   'room-settings-1',
   'room-settings-restricted',
+  'room-settings-access-read',
   'room-settings-picture',
   'chat-room-icon-system',
   'sidebar-room-picture',
@@ -204,6 +206,7 @@ const KEY = new Set([
   'boards-task-history',
   'boards-list',
   'boards-list-interactions',
+  'boards-sidebar-narrow',
   'boards-sidebar',
   'boards-labels-overflow',
   'boards-filter',
@@ -939,8 +942,9 @@ async function archiveGrigory(page: Page, list: Locator): Promise<Locator> {
   return archive;
 }
 
-test('dm-list', async ({ open, win, shot }) => {
-  await open(DM_SEED);
+test('dm-list', async ({ open, win, mock, shot }) => {
+  // Threads on (ADR-0192): the DM search finds a thread's reply.
+  await open({ ...DM_SEED, threads: true });
   const list = await dmHome(win);
   await archiveGrigory(win, list);
   await expect(win.getByTestId('dm-pick')).toBeVisible();
@@ -970,6 +974,18 @@ test('dm-list', async ({ open, win, shot }) => {
   await field.press('Escape');
   await expect(field).toHaveValue('');
   await expect(win.getByTestId('dm-list')).toBeVisible();
+
+  // CBF-258 S5 (ADR-0192 §6): a thread's reply in a DM is found too — «в треде» before the snippet;
+  // a click opens the chat with the thread on the reply.
+  const dmRoot = mock.injectMessage({ roomId: IDS.dms.vera, authorId: IDS.users.vera, content: 'Когда созвон по макетам?' });
+  const dmReply = mock.injectMessage({ roomId: IDS.dms.vera, authorId: IDS.users.anna, content: 'Бэкап макетов выложу до созвона', threadRootId: dmRoot.id });
+  await field.fill('бэкап');
+  const inThread = hits.getByTestId('dm-hit').filter({ hasText: 'в треде' });
+  await expect(inThread).toHaveCount(1);
+  await settle(win);
+  await checkpoint(shot, 'dm-search-thread');
+  await inThread.getByRole('button').click();
+  await expect(win.getByTestId('thread-panel').locator(`[data-message-id="${dmReply.id}"]`)).toBeVisible();
 });
 
 // Count badges (owner 07.10): 1 and 2 digits are perfect circles, 99+ is a pill; the rail tile and the DM rows.
@@ -1034,7 +1050,8 @@ test('dm-delete-confirm', async ({ open, win, shot }) => {
 });
 
 test('dm-chat', async ({ open, win, mock, shot }) => {
-  await open(DM_SEED);
+  // Threads on (ADR-0192): the DM's thread step at the end.
+  await open({ ...DM_SEED, threads: true });
   const list = await dmHome(win);
   // docs/09 #92: Борис read «Да, после обеда.» (✓✓), not the answer below (✓).
   mock.injectMessage({ roomId: IDS.dms.boris, authorId: IDS.users.anna, content: 'Посмотрела, пара замечаний в PR.' });
@@ -1058,6 +1075,16 @@ test('dm-chat', async ({ open, win, mock, shot }) => {
   await settle(win);
   await win.locator('[data-virtuoso-scroller]').first().evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
   await checkpoint(shot, 'dm-chat-days', { axe: false });
+  // CBF-258 S3: a thread in a DM — the panel beside it, «Также отправить в ЛС».
+  const ask = mock.injectMessage({ roomId: IDS.dms.boris, authorId: IDS.users.boris, content: 'Скинешь ссылку на PR с правками?' });
+  mock.injectMessage({ roomId: IDS.dms.boris, authorId: IDS.users.anna, content: 'Да, через пять минут', threadRootId: ask.id });
+  await list.getByRole('button', { name: /Борис Петров/ }).click();
+  await win.getByTestId('thread-strip').click();
+  const panel = win.getByTestId('thread-panel');
+  await expect(panel.locator('[data-message-id]')).toHaveCount(2);
+  await expect(panel.getByLabel('Также отправить в ЛС')).toBeVisible();
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'thread-dm');
 });
 
 /**
@@ -1583,10 +1610,12 @@ test('quick-switcher-filtered', async ({ open, win, mock, shot }) => {
 });
 
 test('chat-context-menu', async ({ open, win, mock, shot }) => {
-  await open();
+  // Threads on (ADR-0192): «Ответить в треде» in the menu.
+  await open({ threads: true });
   await mainWindow(win, mock);
   await win.getByTestId('message-bubble').filter({ hasText: 'Готово, выдал' }).click({ button: 'right' });
   await expect(win.getByRole('menu')).toBeVisible();
+  await expect(win.getByTestId('message-copy-link')).toBeVisible(); // CBF-258 S5, with threads_enabled only
   await checkpoint(shot, 'chat-context-menu');
   // ADR-0140: my message seen by Борис and Вера (✓✓), the next one by nobody (✓); ✓✓ opens
   // «Прочитали»; the same list on top of the message's menu.
@@ -1622,6 +1651,68 @@ test('chat-context-menu', async ({ open, win, mock, shot }) => {
   await checkpoint(shot, 'chat-context-menu-bot');
   await win.getByTestId('message-edit').click();
   await expect(win.getByTestId('composer')).toContainText('Завтра +3');
+  // CBF-312: «Создать задачу» / «Назначить встречу» from Борис's message — the standard forms
+  // prefilled (title, text + byline + link, Борис as a watcher / the only attendee), then the
+  // task's card replied into the chat.
+  await win.keyboard.press('Escape');
+  const boris = win.getByTestId('message-bubble').filter({ hasText: 'Готово, выдал' });
+  await boris.click({ button: 'right' });
+  await expect(win.getByTestId('message-create-task')).toBeVisible();
+  await expect(win.getByTestId('message-schedule')).toBeVisible();
+  await checkpoint(shot, 'chat-menu-from-message');
+  await win.getByTestId('message-create-task').click();
+  await expect(win.getByTestId('create-task-title')).toHaveValue('Готово, выдал.');
+  await expect(win.getByTestId('create-task-watcher')).toHaveAttribute('aria-pressed', 'true');
+  await expect(win.getByTestId('create-task')).toContainText('Борис');
+  // The reply with the link is the author's choice: on by default.
+  await expect(win.getByTestId('create-task-post-card')).toHaveAttribute('aria-pressed', 'true');
+  await checkpoint(shot, 'chat-create-task-from-message');
+  await win.getByTestId('create-task-submit').click();
+  await expect(win.getByTestId('create-task')).toHaveCount(0);
+  await expect(win.getByTestId('task-link-card').last()).toContainText('Готово, выдал.');
+  await checkpoint(shot, 'chat-task-card-from-message');
+  await boris.first().click({ button: 'right' });
+  await win.getByTestId('message-schedule').click();
+  const dialog = win.getByTestId('event-dialog');
+  await expect(dialog).toBeVisible();
+  await expect(dialog.locator('textarea')).toHaveValue(/^> Готово, выдал\./);
+  await expect(dialog.getByTestId('event-title-input')).toHaveValue('Встреча: Готово, выдал.');
+  await checkpoint(shot, 'chat-meeting-from-message');
+  // CBF-312 stage 2: text selected inside a message → «…из фрагмента»; the form gets only the
+  // selected lines, their markup kept (bold, link), nothing else of the message.
+  await win.keyboard.press('Escape');
+  await expect(dialog).toHaveCount(0);
+  mock.injectMessage({
+    roomId: IDS.rooms.general,
+    authorId: IDS.users.boris,
+    content: 'План релиза:\n- собрать **сборку** к пятнице\n- обновить [заметки](https://notes.test/r)\n- прогнать `make gen`',
+  });
+  const plan = win.getByTestId('message-bubble').filter({ hasText: 'План релиза' });
+  await expect(plan).toBeVisible();
+  await plan.locator('[data-message-text]').evaluate((root) => {
+    const texts: Text[] = [];
+    const w = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    for (let n = w.nextNode(); n; n = w.nextNode()) texts.push(n as Text);
+    const from = texts.find((n) => n.data.includes('собрать')) as Text;
+    const to = texts.find((n) => n.data === 'заметки') as Text;
+    const r = document.createRange();
+    r.setStart(from, from.data.indexOf('собрать'));
+    r.setEnd(to, to.data.length);
+    window.getSelection()?.removeAllRanges();
+    window.getSelection()?.addRange(r);
+  });
+  await plan.locator('strong', { hasText: 'сборку' }).click({ button: 'right' });
+  await expect(win.getByTestId('message-create-task')).toHaveText('Создать задачу из фрагмента');
+  await expect(win.getByTestId('message-schedule')).toHaveText('Встреча по фрагменту');
+  await checkpoint(shot, 'chat-menu-from-fragment');
+  await win.getByTestId('message-create-task').click();
+  await expect(win.getByTestId('create-task-title')).toHaveValue('собрать сборку к пятнице');
+  const form = win.getByTestId('create-task');
+  await expect(form.locator('strong', { hasText: 'сборку' })).toBeVisible();
+  await expect(form.getByRole('link', { name: 'заметки' })).toBeVisible();
+  await expect(form).not.toContainText('План релиза');
+  await expect(form).not.toContainText('make gen');
+  await checkpoint(shot, 'chat-create-task-from-fragment');
 });
 
 test('chat-emoji-picker', async ({ open, win, mock, shot }) => {
@@ -1633,12 +1724,70 @@ test('chat-emoji-picker', async ({ open, win, mock, shot }) => {
 });
 
 test('chat-search', async ({ open, win, mock, shot }) => {
-  await open();
+  // Threads on (ADR-0192): replies in threads are found and opened in their thread.
+  await open({ threads: true });
   await mainWindow(win, mock);
   await win.getByRole('button', { name: 'Поиск в #общий' }).click();
   await win.keyboard.type('релиз');
   await expect(win.getByText('1 из 3')).toBeVisible();
   await checkpoint(shot, 'chat-search');
+
+  // CBF-258 S5 (ADR-0192 §6): a thread's reply is found too. In the room's search the hit opens its
+  // thread on the reply (highlighted), the feed stays beside it.
+  const roomId = IDS.rooms.general;
+  const root = mock.injectMessage({ roomId, authorId: IDS.users.vera, content: 'Когда переезжаем на новый сервер?' });
+  const reply = mock.injectMessage({ roomId, authorId: IDS.users.boris, content: 'Бэкап базы сделаю в пятницу, потом переезд', threadRootId: root.id });
+  mock.injectMessage({ roomId, authorId: IDS.users.dina, content: 'Хорошо, предупрежу клиентов', threadRootId: root.id });
+  const field = win.getByPlaceholder('Искать в комнате');
+  await field.press('Escape');
+  await win.locator('[data-virtuoso-scroller]').first().evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
+  await expect(win.getByTestId('thread-strip')).toContainText('2 ответа');
+  await win.getByRole('button', { name: 'Поиск в #общий' }).click();
+  await field.fill('бэкап');
+  const panel = win.getByTestId('thread-panel');
+  const replyRow = panel.locator(`[data-message-id="${reply.id}"]`);
+  await expect(replyRow).toBeVisible();
+  await expect(win.getByText('1 из 1')).toBeVisible();
+  await checkpoint(shot, 'chat-search-thread');
+  await field.press('Escape');
+  await panel.getByRole('button', { name: 'Закрыть тред' }).click();
+  await expect(panel).toHaveCount(0);
+
+  // ⌘K: the hit says «в треде»; «Все» opens the results panel with it; a click opens the thread
+  // over the results (the right slot: thread ?? search), and closing it brings the results back.
+  await win.keyboard.press(`${MOD}+k`);
+  await win.keyboard.type('бэкап');
+  const hit = win.getByTestId('search-hit').filter({ hasText: 'в треде' });
+  await expect(hit).toHaveCount(1);
+  await win.mouse.move(0, 0);
+  // axe off: the selected row's <mark> (accent-text on bg-active, 3.6:1) predates S5 — docs/09.
+  await checkpoint(shot, 'quick-switcher-thread', { axe: false });
+  await win.getByTestId('search-more').first().click();
+  const results = win.getByTestId('search-panel');
+  const result = results.getByTestId('search-result').filter({ hasText: 'в треде' });
+  await expect(result).toHaveCount(1);
+  await checkpoint(shot, 'search-results-thread');
+  await result.click();
+  await expect(replyRow).toBeVisible();
+  await expect(panel.locator('.row-highlight')).toContainText('Бэкап базы');
+  await expect(results).toHaveCount(0);
+  await checkpoint(shot, 'search-results-thread-jump');
+  await panel.getByRole('button', { name: 'Закрыть тред' }).click();
+  await expect(results.getByTestId('search-result').filter({ hasText: 'в треде' })).toHaveCount(1);
+
+  // ⌘K with the author filter (the workspace search): the reply is found too, says «в треде» and
+  // opens its thread.
+  await win.keyboard.press(`${MOD}+k`);
+  await win.keyboard.type('Борис');
+  await win.locator(`[id="qs-u-${IDS.users.boris}"]`).hover(); // the member row: Enter = «Сообщения» (the author filter)
+  await win.keyboard.press('Enter');
+  await win.keyboard.type('бэкап');
+  const byAuthor = win.getByRole('option').filter({ hasText: 'в треде' });
+  await expect(byAuthor).toHaveCount(1);
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'quick-switcher-thread-author', { axe: false }); // the same <mark> contrast, docs/09
+  await win.keyboard.press('Enter');
+  await expect(replyRow).toBeVisible();
 });
 
 /**
@@ -1655,11 +1804,122 @@ async function focusDoneBubble(page: Page): Promise<void> {
   const actions = page.getByTestId('message-actions');
   await expect(actions).toHaveCount(1);
   await expect(actions).toHaveCSS('opacity', '1');
-  await expect(actions.getByRole('button', { name: 'Ответить' })).toBeVisible();
+  await expect(actions.getByRole('button', { name: 'Ответить', exact: true })).toBeVisible();
+}
+
+/**
+ * CBF-258 S3 (ADR-0192 §8): message threads in «общий» — the strip under a root (5 replies, five
+ * faces) and a reply also sent to the room, the panel with its replies, an empty thread from the
+ * hover bar's «Ответить в треде», a deleted root kept as its placeholder in the feed and the panel.
+ * At 960 px the panel floats over the chat; from 1280 px it is a column (dark-1440 / light-1440).
+ */
+async function threadSteps(win: Page, mock: MockServer, shot: Shot): Promise<void> {
+  const u = IDS.users;
+  const roomId = IDS.rooms.general;
+  // CBF-258 S4: «Треды» on top of the room list, calm; the list while it loads, then empty.
+  const threadsRow = win.getByTestId('threads-row');
+  await expect(threadsRow).toBeVisible();
+  mock.holdThreadsList();
+  await threadsRow.click();
+  await expect(win.getByTestId('threads-loading')).toBeVisible();
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'threads-loading');
+  mock.releaseThreadsList();
+  await expect(win.getByTestId('threads-empty')).toBeVisible();
+  await checkpoint(shot, 'threads-empty');
+  await win.locator('aside').getByRole('button', { name: /общий/ }).first().click();
+  await expect(win.getByRole('heading', { name: 'общий' })).toBeVisible();
+  const root = mock.injectMessage({ roomId, authorId: u.vera, content: 'Кто посмотрит макет новой ленты до пятницы?' });
+  const replies: Array<[string, string]> = [
+    [u.boris, 'Я гляну сегодня вечером'],
+    [u.grigory, 'Мне тоже интересно, добавьте в созвон'],
+    [u.dina, 'Скинула замечания в макет'],
+    [u.boris, 'Поправил отступы в карточках'],
+  ];
+  for (const [authorId, content] of replies) mock.injectMessage({ roomId, authorId, content, threadRootId: root.id });
+  mock.injectMessage({ roomId, authorId: u.anna, content: 'Итог: макет утверждён, в пятницу в работу', threadRootId: root.id, threadBroadcast: true });
+  const strip = win.getByTestId('thread-strip');
+  await expect(strip).toContainText('5 ответов');
+  await expect(win.getByTestId('thread-broadcast-link')).toHaveCount(1);
+  await win.mouse.move(0, 0);
+  await settle(win);
+  await win.locator('[data-virtuoso-scroller]').first().evaluate((el) => el.scrollTo({ top: el.scrollHeight }));
+  await checkpoint(shot, 'thread-strip');
+
+  await strip.click();
+  const panel = win.getByTestId('thread-panel');
+  await expect(panel.getByTestId('thread-divider')).toContainText('5 ответов');
+  await expect(panel.locator('[data-message-id]')).toHaveCount(6);
+  await expect(panel.getByLabel('Также отправить в #общий')).toBeVisible();
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'thread-panel');
+
+  // «Ответить в треде» on a message without a thread: the panel opens empty, the composer focused.
+  await panel.getByRole('button', { name: 'Закрыть тред' }).click();
+  await expect(panel).toHaveCount(0);
+  // With the mouse, as a user does: hover the message, then click the bar's button (a bar shown
+  // by keyboard focus alone goes on a mouse press — the bubble loses focus — as for «Ответить»).
+  await win.mouse.move(0, 0);
+  await settle(win);
+  await win.getByTestId('message-bubble').filter({ hasText: 'Готово, выдал' }).hover();
+  const threadAction = win.getByTestId('message-actions').getByTestId('thread-reply-action');
+  await expect(threadAction).toBeVisible();
+  await threadAction.click();
+  await expect(panel.getByTestId('thread-empty')).toBeVisible();
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'thread-empty');
+  await panel.getByRole('button', { name: 'Закрыть тред' }).click();
+
+  // A deleted root with a live thread: «Сообщение удалено» with its strip, and in the panel.
+  const mine = mock.injectMessage({ roomId, authorId: u.anna, content: 'Переносим созвон на четверг?' });
+  mock.injectMessage({ roomId, authorId: u.boris, content: 'Да, четверг подходит', threadRootId: mine.id });
+  await expect(strip).toHaveCount(2);
+  await strip.last().click();
+  await expect(panel.locator('[data-message-id]')).toHaveCount(2);
+  await panel.getByTestId('thread-root').getByTestId('message-bubble').click({ button: 'right' });
+  await win.getByRole('menuitem', { name: 'Удалить', exact: true }).click();
+  await win.getByRole('dialog', { name: 'Удалить сообщение' }).getByRole('button', { name: 'Удалить' }).click();
+  await expect(win.getByTestId('thread-deleted-root')).toHaveCount(2);
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'thread-deleted-root');
+  await panel.getByRole('button', { name: 'Закрыть тред' }).click();
+
+  // CBF-258 S4: replies addressed to me light «Треды» (the room's own badge stays as it was): a
+  // reply in a thread I wrote in (Анна's «Итог»), a direct mention in Веры's other thread.
+  const other = mock.injectMessage({ roomId, authorId: u.vera, content: 'Где лежит свежий бриф по лендингу?' });
+  mock.injectMessage({ roomId, authorId: u.dina, content: 'Вроде в папке маркетинга', threadRootId: other.id });
+  mock.injectMessage({ roomId, authorId: u.boris, content: 'Отлично, тогда беру карточки на себя', threadRootId: root.id });
+  mock.injectMessage({ roomId, authorId: u.vera, content: `@${u.anna} подскажешь, где бриф?`, threadRootId: other.id });
+  await expect(threadsRow).toHaveAccessibleName(/2 треда с новыми ответами/);
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'threads-row-badge');
+
+  // The panel's «…»: follow / unfollow.
+  await strip.first().click();
+  await panel.getByTestId('thread-menu').click();
+  await expect(win.getByTestId('thread-follow')).toHaveText(/Выключить уведомления об ответах/);
+  await checkpoint(shot, 'thread-menu');
+  await win.keyboard.press('Escape');
+  await panel.getByRole('button', { name: 'Закрыть тред' }).click();
+
+  // The list: the newest last reply first, bold while unread, «@» for the mention.
+  await threadsRow.click();
+  const items = win.getByTestId('threads-item');
+  await expect(items).toHaveCount(3);
+  await expect(items.first()).toContainText('подскажешь, где бриф?');
+  await expect(items.first().getByTestId('threads-item-mention')).toBeVisible();
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'threads-list');
+  // A row opens its room and the thread's panel.
+  await items.first().click();
+  await expect(panel.locator('[data-message-id]')).toHaveCount(3);
+  await expect(win.getByRole('heading', { name: 'общий' })).toBeVisible();
+  await panel.getByRole('button', { name: 'Закрыть тред' }).click();
 }
 
 test('chat-hover-actions', async ({ open, win, mock, shot }) => {
-  await open();
+  // Threads on (ADR-0192): the thread action in the bar, then the thread steps.
+  await open({ threads: true });
   await mainWindow(win, mock);
   await focusDoneBubble(win);
   await checkpoint(shot, 'chat-hover-actions');
@@ -1671,6 +1931,7 @@ test('chat-hover-actions', async ({ open, win, mock, shot }) => {
   await expect(win.getByRole('button', { name: 'Повторить' })).toHaveCount(0);
   await win.mouse.move(0, 0);
   await checkpoint(shot, 'chat-send-too-large');
+  await threadSteps(win, mock, shot);
 });
 
 /**
@@ -1729,7 +1990,7 @@ test('chat-hover-actions-bounds', async ({ open, win, mock }) => {
   await win.mouse.move(bar.x + bar.width / 2, bar.y + bar.height / 2, { steps: 12 });
   await win.waitForTimeout(400);
   await expect(actions).toHaveCount(1);
-  await expect(actions.getByRole('button', { name: 'Ответить' })).toBeVisible();
+  await expect(actions.getByRole('button', { name: 'Ответить', exact: true })).toBeVisible();
   // Gone ~200 ms after the pointer leaves (not at once, not never).
   await win.mouse.move(0, 0);
   const left = Date.now();
@@ -2217,18 +2478,21 @@ test('temp-room-menu', async ({ open, win, mock, shot }) => {
 
 /** Workspace settings → «Общие»: the members' temporary-room switch and the archive of closed rooms. */
 test('settings-temp-archive', async ({ open, win, mock, shot }) => {
-  await open();
+  // Threads on (ADR-0192): the archived room's thread at the end.
+  await open({ threads: true });
   await mainWindow(win, mock);
   const nowMs = await win.evaluate(() => Date.now());
   mock.setClock(nowMs - 2 * 3_600_000);
   const room = mock.addTempRoom({ workspaceId: IDS.workspaces.main, name: 'Созвон с подрядчиком', expiresAtMs: nowMs - 3_600_000, createdBy: IDS.users.vera });
-  mock.injectMessage({ roomId: room.id, authorId: IDS.users.vera, content: 'Спасибо, договорились' });
+  const agreed = mock.injectMessage({ roomId: room.id, authorId: IDS.users.vera, content: 'Спасибо, договорились' });
   mock.injectMessage({ roomId: room.id, authorId: IDS.users.anna, content: 'До связи' });
+  // CBF-258 S3: a thread in the room — readable in the archive, nothing to write with.
+  mock.injectMessage({ roomId: room.id, authorId: IDS.users.boris, content: 'Протокол встречи пришлю завтра', threadRootId: agreed.id });
   mock.setClock(nowMs - 3_600_000);
   mock.expireTempRooms();
   mock.setClock(nowMs);
-  await win.getByTestId('titlebar-title').click();
-  await win.getByRole('menuitem', { name: 'Настройки', exact: true }).click();
+  // The archive lives behind the sidebar's «Архив · N» row since 2575a45ab, not in settings.
+  await win.getByTestId('temp-archive-button').click();
   await expect(win.getByTestId('temp-archive-row')).toHaveCount(1);
   await win.getByTestId('temp-archive').scrollIntoViewIfNeeded();
   await expect(win.getByTestId('temp-archive-row')).toContainText('2 сообщения');
@@ -2238,6 +2502,12 @@ test('settings-temp-archive', async ({ open, win, mock, shot }) => {
   await expect(win.getByTestId('archived-banner')).toContainText('Комната в архиве');
   await expect(win.getByTestId('archived-chat')).toContainText('До связи');
   await expect(win.getByTestId('composer')).toHaveCount(0);
+  await win.getByTestId('thread-strip').click();
+  const panel = win.getByTestId('thread-panel');
+  await expect(panel.locator('[data-message-id]')).toHaveCount(2);
+  await expect(panel.getByTestId('thread-composer')).toHaveCount(0);
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'thread-archived');
 });
 
 /** Settings windows: one test per section (left list = role «tab»), numbered like the snapshots. */
@@ -2830,6 +3100,39 @@ test('room-settings-restricted', async ({ open, win, mock, shot }) => {
   await expect(win.getByTestId('room-who-sees-row')).toHaveCount(1);
   await win.getByTestId('room-who-sees').scrollIntoViewIfNeeded();
   await checkpoint(shot, 'room-settings-restricted');
+});
+
+// CBF-309: a plain member (no MANAGE_ROOM, no settings) opens «Доступ» of a room read-only from the
+// room menu and the header — the level as text, the creator, whom to ask, the roles with rules.
+test('room-settings-access-read', async ({ open, win, mock, shot }) => {
+  await open();
+  await mainWindow(win, mock);
+  const ws = IDS.workspaces.main;
+  const space = mock.state.workspaces.get(ws);
+  const me = mock.state.members.find((m) => m.workspaceId === ws && m.userId === IDS.users.anna);
+  const room = mock.state.rooms.get(IDS.rooms.general);
+  if (!space || !me || !room) throw new Error('no workspace');
+  space.ownerId = IDS.users.boris;
+  me.role = WorkspaceRole.MEMBER;
+  room.createdBy = IDS.users.boris;
+  await win.reload();
+  await expect(win.getByRole('heading', { name: 'общий' })).toBeVisible({ timeout: 30_000 });
+  // No settings icon, the access one instead; the room menu offers «Доступ» where managers have «Настройки».
+  await expect(win.getByRole('button', { name: 'Настройки комнаты' })).toHaveCount(0);
+  await win.locator('aside').getByRole('button', { name: /общий/ }).first().click({ button: 'right' });
+  await expect(win.getByTestId('room-menu-access')).toBeVisible();
+  await win.keyboard.press('Escape');
+  await win.getByTestId('room-access-open').click();
+  await expect(win.getByRole('dialog').getByRole('tablist').getByRole('tab')).toHaveText(['Доступ']);
+  await expect(win.getByTestId('access-level-read')).toContainText('Для всех в пространстве');
+  await expect(win.getByTestId('access-fixed-creator')).toContainText('Борис Петров');
+  await expect(win.getByTestId('room-access-who')).toContainText('Кто может менять доступ: ');
+  await expect(win.getByTestId('room-access-target').first()).toBeVisible();
+  await expect(win.getByTestId('room-access-value').first()).toBeVisible();
+  await expect(win.getByRole('radio')).toHaveCount(0);
+  await expect(win.getByTestId('room-who-sees-picker')).toHaveCount(0);
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'room-settings-access-read', { axe: false });
 });
 
 // ADR-0092: «Основное» of the room settings with a picture — the 44 px preview, «Загрузить картинку» and «Убрать».
@@ -5611,6 +5914,24 @@ test('boards-task', async ({ open, win, mock, shot }) => {
   await expect(panel.getByTestId('task-files-jump')).toContainText('3');
   // axe off (02.12): pre-existing label-content-name-mismatch in the shell / comments (09-ui-backlog).
   await checkpoint(shot, 'boards-task', { axe: false });
+  // CBF-313: a click on the key in the breadcrumbs opens a field in place (no copying); an unknown
+  // key shows «Задача не найдена» floating under it (the header keeps its height); Esc gives the key back.
+  const keyBtn = panel.getByTestId('panel-key');
+  const headH = (await panel.getByTestId('task-panel-header').boundingBox())?.height;
+  await keyBtn.click();
+  const keyField = panel.getByTestId('panel-key-input');
+  await expect(keyField).toBeFocused();
+  await expect(keyField).toHaveValue('CAL-3');
+  await checkpoint(shot, 'boards-task-key-jump-edit', { axe: false });
+  await keyField.fill('nope-404');
+  await keyField.press('Enter');
+  await expect(panel.getByTestId('panel-key-error')).toHaveText('Задача не найдена');
+  await expect(keyField).toHaveAttribute('aria-invalid', 'true');
+  expect((await panel.getByTestId('task-panel-header').boundingBox())?.height).toBe(headH);
+  await checkpoint(shot, 'boards-task-key-jump-error', { axe: false });
+  await keyField.press('Escape');
+  await expect(keyBtn).toBeFocused();
+  await expect(keyBtn).toHaveText('CAL-3');
   // CBF-300: the description's markdown — headings, lists, checkboxes, a table, a quote and code
   // blocks render as the document they are (the typography pass, both themes via the projects).
   const desc = panel.getByTestId('task-description');
@@ -5895,6 +6216,26 @@ test('boards-task', async ({ open, win, mock, shot }) => {
   await expect(panel.getByTestId('task-position')).toHaveText('3 / 4');
   await win.mouse.move(0, 0);
   await checkpoint(shot, 'boards-task-subtask-of', { axe: false });
+  // CBF-306: the parent's point in the column — the quiet arrow opens it (the accent «Открыть»
+  // line is gone); hovering shows the card (key, status, subtask progress); the right click —
+  // «Открыть» / «Копировать ссылку» / «Убрать родителя».
+  await panel.getByTestId('prop-parent').scrollIntoViewIfNeeded();
+  await expect(panel.getByTestId('prop-parent')).toContainText('CAL-3');
+  await expect(panel.getByTestId('prop-parent-open')).toBeVisible();
+  await panel.getByTestId('prop-parent-target').hover();
+  await expect(win.getByTestId('parent-card')).toContainText('CAL-3');
+  await expect(win.getByTestId('parent-card')).toContainText('В работе');
+  await expect(win.getByTestId('parent-card-progress')).toContainText('1 из 4');
+  await checkpoint(shot, 'boards-task-parent-card', { keepPointer: true, axe: false });
+  await win.mouse.move(0, 0);
+  await panel.getByTestId('prop-parent-target').click({ button: 'right' });
+  await expect(win.getByTestId('parent-context')).toBeVisible();
+  await expect(win.getByTestId('parent-context-open')).toBeVisible();
+  await expect(win.getByTestId('parent-context-copy')).toBeVisible();
+  await expect(win.getByTestId('parent-context-remove')).toBeVisible();
+  await checkpoint(shot, 'boards-task-parent-context', { axe: false });
+  await win.keyboard.press('Escape');
+  await expect(win.getByTestId('parent-context')).toHaveCount(0);
   await panel.getByTestId('task-close').click();
   await expect(panel).toBeHidden();
   // The row context menu: «Создать связанную» and «Отметить как». CAL-3 (a root with subtasks)
@@ -6033,6 +6374,27 @@ test('boards-task-comments', async ({ open, win, mock, shot }) => {
   await expect(win.getByTestId('read-by-popover').getByTestId('read-by-row')).toHaveCount(1);
   await checkpoint(shot, 'boards-task-comment-read-by', { axe: false }); // axe: the truncated assignee chips of the panel behind (label-content-name-mismatch, pre-existing on the branch base)
   await win.keyboard.press('Escape');
+  // CBF-311, ADR-0194: task keys in a comment and in the description are links (any case; the key
+  // in code and ZZZ-9 — no such task — stay text); the tasks they mention are listed under
+  // «Упоминания», quieter than the manual links — CAL-4 is not, CAL-3 already blocks it.
+  if (cal3) {
+    mock.injectMessage({ roomId: cal3.task.roomId, authorId: IDS.users.boris, content: 'Зависит от cal-1 и CAL-2, не путать с `CAL-4` и ZZZ-9' });
+    mock.boards.updateAs(IDS.users.boris, cal3.task.id, { description: 'Сначала CAL-4, потом пост MKT-1.' });
+  }
+  const keyed = panel.locator('[data-message-id]').filter({ hasText: 'Зависит от' });
+  await expect(keyed.getByTestId('task-key-link')).toHaveCount(2);
+  await expect(keyed.getByTestId('task-key-link').first()).toHaveText('cal-1');
+  await expect(panel.getByTestId('task-description').getByTestId('task-key-link')).toHaveCount(2);
+  const mentioned = panel.getByTestId('task-mentions').getByTestId('task-line');
+  await expect(mentioned).toHaveCount(3);
+  await expect(mentioned.filter({ hasText: 'CAL-4' })).toHaveCount(0);
+  await keyed.scrollIntoViewIfNeeded();
+  await win.mouse.move(0, 0);
+  await checkpoint(shot, 'boards-task-comment-task-keys', { axe: false }); // axe: the truncated assignee chips of the panel behind (label-content-name-mismatch, pre-existing on the branch base)
+  await panel.getByTestId('task-description').evaluate((el) => el.scrollIntoView({ block: 'start' }));
+  await checkpoint(shot, 'boards-task-key-description', { axe: false }); // axe: as above
+  await panel.getByTestId('task-mentions').evaluate((el) => el.scrollIntoView({ block: 'center' }));
+  await checkpoint(shot, 'boards-task-key-mentions', { axe: false }); // axe: as above
   // #87: another task whose comments span several days: the same pills as in the chat.
   await win.getByTestId('boards-list').getByTestId('board-row').first().click(); // the board again: the panel closes
   await expect(panel).toHaveCount(0);
@@ -6127,6 +6489,14 @@ test('boards-task-prs', async ({ open, win, mock, shot }) => {
   await win.mouse.move(0, 0);
   // axe off: pre-existing label-content-name-mismatch in the shell (09-ui-backlog, 02.12).
   await checkpoint(shot, 'boards-task-prs-folded', { axe: false });
+  // CBF-306: the row's right click — «Открыть» / «Копировать ссылку» (the phone: long press).
+  await prs.getByTestId('pr-link').first().click({ button: 'right' });
+  await expect(win.getByTestId('pr-link-context')).toBeVisible();
+  await expect(win.getByTestId('pr-link-context-open')).toBeVisible();
+  await expect(win.getByTestId('pr-link-context-copy')).toBeVisible();
+  await checkpoint(shot, 'boards-task-pr-context', { axe: false });
+  await win.keyboard.press('Escape');
+  await expect(win.getByTestId('pr-link-context')).toHaveCount(0);
   // Unfolding in place: every row in the rank order, the column's scroll stays where it was.
   const column = win.getByTestId('task-props-column');
   const before = await column.evaluate((el) => el.scrollTop);
@@ -6193,25 +6563,31 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   const tb = await toggleBtn.boundingBox();
   const mb = await menuBtn.boundingBox();
   if (!tb || !mb) throw new Error('no star / ⋯');
-  expect(Math.abs(mb.x - (tb.x + tb.width) - 4)).toBeLessThanOrEqual(1); // CBF-256: the star sits 4 px left of the ⋯
+  expect(Math.abs(mb.x - (tb.x + tb.width) - 10)).toBeLessThanOrEqual(1); // CBF-256/307: the star sits in the star cell, 10 px left of the ⋯
   await even('category header', list.getByTestId('board-category').first(), list.getByTestId('board-category').first().getByTestId('board-category-more'), false);
   // ADR-0180: stars from the row's hover action build «Избранное» above «Доски»; the starred rows
-  // stay in «Доски» (CBF-256: no star at rest).
-  // CBF-256: no star at rest for a plain board; on hover the toggle fades in (opacity only).
+  // stay in «Доски».
+  // CBF-256: a plain board has no star at rest; on hover the toggle fades in (opacity only).
   await win.mouse.move(0, 0);
   await expect(toggleBtn).toHaveCSS('opacity', '0');
   await firstBoard.hover();
   await expect(toggleBtn).toHaveCSS('opacity', '1');
   await toggleBtn.click();
   await expect(toggleBtn).toHaveAttribute('aria-pressed', 'true');
-  // No star at rest, also for a favourite: no mark in the row, the toggle is transparent.
+  // CBF-265: a favourite is marked at rest — a small star in the star cell (both copies of the
+  // row); on hover the mark yields to the toggle in the same cell (visibility, no reflow).
   await win.mouse.move(0, 0);
-  await expect(firstBoard.getByTestId('board-fav-mark')).toHaveCount(0);
+  await expect(firstBoard.getByTestId('board-fav-mark')).toBeVisible();
+  const nameBeforeFav = await firstBoard.locator('.truncate').first().boundingBox();
+  await firstBoard.hover();
+  await expect(firstBoard.getByTestId('board-fav-mark')).toBeHidden();
+  await expect(toggleBtn).toHaveCSS('opacity', '1');
+  expect((await firstBoard.locator('.truncate').first().boundingBox())?.width).toBe(nameBeforeFav?.width);
+  await checkpoint(shot, 'boards-sidebar-row-fav-hover', { keepPointer: true });
+  await win.mouse.move(0, 0);
+  await expect(firstBoard.getByTestId('board-fav-mark')).toBeVisible();
   await expect(toggleBtn).toHaveCSS('opacity', '0');
   await checkpoint(shot, 'boards-sidebar-row-fav');
-  await firstBoard.hover();
-  await expect(toggleBtn).toHaveCSS('opacity', '1');
-  await checkpoint(shot, 'boards-sidebar-row-fav-hover', { keepPointer: true });
   const marketing = list.getByTestId('board-row').filter({ hasText: 'Маркетинг' });
   await marketing.hover();
   await marketing.getByTestId('board-fav-toggle').click();
@@ -6305,6 +6681,10 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   await win.mouse.move(head.x + 60, head.y + head.height / 2, { steps: 6 });
   await win.mouse.up();
   await expect(inFolder).toHaveCount(2);
+  // CBF-265: the dropped board is starred (that is what «into a folder» means), and its nested row
+  // carries the resting star like every favourite.
+  await expect.poll(() => [...mock.boards.boards.values()].find((r) => r.board.name === 'Маркетинг')?.favorites?.get(IDS.users.anna)).toBeGreaterThanOrEqual(0);
+  await expect(marketing.getByTestId('board-fav-mark')).toHaveCount(1);
   await even('folder header', folder, folder.getByTestId('board-folder-more'), false);
   await folder.hover();
   await checkpoint(shot, 'boards-sidebar-folders-hover', { keepPointer: true });
@@ -6332,33 +6712,35 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   const devRec = [...mock.boards.boards.values()].find((r) => r.board.name === 'Разработка');
   await expect.poll(() => devRec?.placed?.get(IDS.users.anna)?.categoryId ?? '').not.toBe('');
   expect(devRec?.board.categoryId ?? '').toBe('');
-  // A folder of mine among the groups: «В группу › Новая папка…» names it and puts the board there.
+  // «В группу ›» has no folders (CBF-265: a folder is not a group) — the last item stars the board
+  // into a new folder of «Избранное».
   await marketing.hover();
   await marketing.getByTestId('board-row-more').click();
   await win.getByTestId('board-move-group').click();
-  await win.getByTestId('board-move-new-folder').click();
-  await win.getByTestId('prompt-field').fill('Моё');
-  await win.getByTestId('prompt-field').press('Enter');
-  const topFolder = list.getByTestId('board-top-folder');
-  await expect(topFolder).toContainText('Моё');
-  await expect(topFolder.getByTestId('board-folder-icon')).toHaveCount(1);
-  await expect(marketing).toHaveCount(1);
+  await expect(win.getByTestId('board-move-group-menu').getByText('Мои проекты')).toHaveCount(0);
+  await win.getByTestId('board-move-new-fav-folder').click();
+  await win.getByTestId('board-folder-new-name').fill('Моё');
+  await win.getByTestId('board-folder-new-name').press('Enter');
+  const favFolder = list.getByTestId('board-folder').filter({ hasText: 'Моё' });
+  await expect(favFolder).toHaveCount(1);
+  await expect(list.locator('[data-fav-row]:not([data-folder=""])').filter({ hasText: 'Маркетинг' })).toHaveCount(1);
+  await expect(marketing.getByTestId('board-fav-mark')).toHaveCount(1);
   await win.mouse.move(0, 0);
   await checkpoint(shot, 'boards-sidebar-mine');
   // «Изменить общий порядок»: a thin banner on top, the shared layout (no placements of mine, no
-  // «Избранное», no folders of mine); «Готово» goes back to my column.
+  // «Избранное»); «Готово» goes back to my column.
   await promoHead.hover();
   await promoHead.getByTestId('board-category-more').click();
   await win.getByTestId('boards-edit-shared').click();
   await expect(win.getByTestId('boards-shared-edit')).toContainText('Вы меняете порядок для всех');
   await expect(uncategorized).toHaveCount(1);
-  await expect(topFolder).toHaveCount(0);
+  await expect(favFolder).toHaveCount(0);
   await expect(list.getByTestId('boards-fav-section')).toHaveCount(0);
   await win.mouse.move(0, 0);
   await checkpoint(shot, 'boards-sidebar-shared-edit');
   await win.getByTestId('boards-shared-edit-done').click();
   await expect(win.getByTestId('boards-shared-edit')).toHaveCount(0);
-  await expect(topFolder).toHaveCount(1);
+  await expect(favFolder).toHaveCount(1);
   // «Мои задачи» → «Показывать › Не показывать» (C1): it leaves the column for «Ещё»; the popover and «Настроить колонку…».
   await win.getByTestId('my-tasks').click({ button: 'right' });
   await win.getByTestId('my-tasks-context').getByText('Показывать').click();
@@ -6378,11 +6760,6 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   await win.keyboard.press('Escape');
   await expect(win.getByTestId('my-tasks')).toHaveCount(1);
   await expect(uncategorized).toHaveCount(1);
-  await topFolder.hover();
-  await topFolder.getByTestId('board-top-folder-more').click();
-  await win.getByTestId('board-top-folder-menu').getByText('Удалить папку').click();
-  await win.getByRole('button', { name: 'Удалить' }).click();
-  await expect(topFolder).toHaveCount(0);
   // C2: «Не показывать» on «Без категории» takes away the header and its rows (the categories
   // stay) and lists it in «Ещё»; a click there shows it again.
   await uncategorized.click({ button: 'right' });
@@ -6394,12 +6771,15 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   await win.getByTestId('boards-more').click();
   await win.getByTestId('boards-more-item').filter({ hasText: 'Без категории' }).click();
   await expect(uncategorized).toHaveCount(1);
-  // The folder goes (its boards stay starred at the root), then the stars.
-  await folder.hover();
-  await folder.getByTestId('board-folder-more').click();
-  await win.getByTestId('board-folder-menu').getByText('Удалить папку').click();
-  await win.getByRole('button', { name: 'Удалить' }).click();
-  await expect(folder).toHaveCount(0);
+  // The folders go (their boards stay starred at the root), then the stars.
+  for (const name of ['Мои проекты', 'Моё']) {
+    const f = list.getByTestId('board-folder').filter({ hasText: name });
+    await f.hover();
+    await f.getByTestId('board-folder-more').click();
+    await win.getByTestId('board-folder-menu').getByText('Удалить папку').click();
+    await win.getByRole('button', { name: 'Удалить' }).click();
+    await expect(f).toHaveCount(0);
+  }
   await expect(favRows).toHaveCount(2);
   for (const row of [favRows.first(), favRows.first()]) {
     await row.hover();
@@ -6605,6 +6985,77 @@ test('boards-list', async ({ open, win, mock, shot }) => {
   await checkpoint(shot, 'boards-sidebar-mytasks', { axe: false }); // the rail's badges: the axe debt of docs/09 (label-content-name-mismatch)
 });
 
+// CBF-307 probe: «Избранное» at the column's minimum width with long names, folders and counters.
+test('boards-sidebar-narrow', async ({ open, win, mock, shot }) => {
+  await open({ ui: { sidebarWidth: 200 } });
+  const list = win.getByTestId('boards-list');
+  const anna = IDS.users.anna;
+  const lead = (u: string): { userId: string; isLead: boolean; note: string } => ({ userId: u, isLead: true, note: '' });
+  const mk = (name: string, key: string, tasks: number, priv = false): string => {
+    const rec = mock.boards.createBoard(IDS.workspaces.main, anna, { name, key, emoji: '', isPrivate: priv, description: '', template: BoardTemplate.SIMPLE });
+    for (let i = 0; i < tasks; i++)
+      mock.boards.createTask(rec.board.id, anna, { title: `Задача ${i}`, description: '', statusId: '', priority: TaskPriority.MEDIUM, assignees: [lead(anna)], labelIds: [], startOn: '', dueOn: '', estimate: 0, parentId: '', milestoneId: '', afterTaskId: '' });
+    return rec.board.id;
+  };
+  const longRoot = mk('Длинное название доски для проверки наложения в колонке', 'LONGA', 2);
+  const longNested = mk('Приватная доска с ещё более длинным названием для обрезки', 'LONGP', 2, true);
+  const pill99 = mk('Доска со сотней открытых задач для широкой пилюли', 'LONGC', 100);
+  mock.boards.createFavFolder(IDS.workspaces.main, anna, 'Очень длинное название папки избранного', longNested);
+  mock.boards.setFavorite(longRoot, anna, true);
+  mock.boards.setFavorite(pill99, anna, true);
+  const cal = [...mock.boards.boards.values()].find((r) => r.board.name === 'Разработка');
+  if (!cal) throw new Error('no CAL board');
+  mock.boards.setFavorite(cal.board.id, anna, true);
+  // An unread task of the 100-task board (a status change by a teammate): the row's count turns
+  // into the accent pill, the widest thing the trail carries.
+  const pillRec = mock.boards.taskByKey('LONGC-1');
+  if (!pillRec) throw new Error('no LONGC-1');
+  const pillBoard = [...mock.boards.boards.values()].find((r) => r.board.id === pillRec.task.boardId);
+  const next = pillBoard?.board.statuses.find((s) => s.id !== pillRec.task.statusId);
+  if (!next) throw new Error('no second status');
+  mock.boards.updateAs(IDS.users.boris, pillRec.task.id, { statusId: next.id });
+  // The counters and the unread set live in the snapshot: reload before measuring.
+  await win.reload();
+  await expect(win.locator('aside').first()).toBeVisible({ timeout: 30_000 });
+  await win.getByTestId('section-boards').click();
+  await expect(list.getByTestId('board-fav-row')).toHaveCount(4);
+  // The accent pill needs the board's tasks in the store: open the 100-task board by its row.
+  const pillRow = list.getByTestId('board-fav-row').filter({ hasText: 'Доска со сотней' });
+  await pillRow.click();
+  await expect(pillRow.locator('[data-count-badge]')).toHaveText('99+');
+  await win.mouse.move(900, 550); // pointer away from the rows: everything at rest
+  await settle(win);
+  const probe = await win.evaluate(() => {
+    const box = (el: Element | null) => {
+      if (!el) return null;
+      const b = el.getBoundingClientRect();
+      return { x: Math.round(b.x * 10) / 10, y: Math.round(b.y * 10) / 10, w: Math.round(b.width * 10) / 10, h: Math.round(b.height * 10) / 10 };
+    };
+    // The boxes' overlap width on x (0 or negative: disjoint).
+    const ox = (a: ReturnType<typeof box>, b: ReturnType<typeof box>) => (a && b ? Math.round((Math.min(a.x + a.w, b.x + b.w) - Math.max(a.x, b.x)) * 10) / 10 : 0);
+    return [...document.querySelectorAll('[data-testid="board-fav-row"], [data-testid="board-row"]')].map((r) => {
+      const star = r.querySelector('[data-testid="board-fav-mark"]');
+      const pill = r.querySelector('[data-count-badge]');
+      const num = [...r.querySelectorAll('span')].find((s) => typeof s.className === 'string' && s.className.includes('tabular-nums') && !s.querySelector('*'));
+      return {
+        label: (r.querySelector('.truncate')?.textContent ?? '').slice(0, 22),
+        fav: !!star,
+        starVsName: ox(box(star), box(r.querySelector('.truncate'))),
+        starVsPill: ox(box(star), box(pill)),
+        starVsNum: ox(box(star), box(num ?? null)),
+      };
+    });
+  });
+  await checkpoint(shot, 'boards-sidebar-narrow', { axe: false });
+  // CBF-307: at no width, name length or counter may the resting star overlap the name or the count.
+  for (const r of probe) {
+    if (!r.fav) continue;
+    expect(r.starVsName, `star vs name on «${r.label}»`).toBeLessThanOrEqual(0);
+    expect(r.starVsPill, `star vs pill on «${r.label}»`).toBeLessThanOrEqual(0);
+    expect(r.starVsNum, `star vs count on «${r.label}»`).toBeLessThanOrEqual(0);
+  }
+});
+
 /**
  * ADR-0180, the whole boards column by hand (the owner asked to retest everything): every click,
  * drag and menu against the mock server, with assertions only (the pictures are boards-list's).
@@ -6769,37 +7220,53 @@ test('boards-list-interactions', async ({ open, win, mock }) => {
   await expect(list.getByTestId('board-fav-row')).toHaveCount(3);
   await expect(inFolder('Операции')).toHaveCount(0);
 
-  // ---- My folders among the groups: create, into, between, out of.
-  const newTop = async (name: string): Promise<void> => {
-    await more(list.getByTestId('boards-all-section'), 'boards-all-section-more');
-    await win.getByTestId('boards-new-top-folder').click();
-    await win.getByTestId('prompt-field').fill(name);
-    await win.getByTestId('prompt-field').press('Enter');
-    await expect(list.getByTestId('board-top-folder').filter({ hasText: name })).toHaveCount(1);
-  };
-  await newTop('Моё 1');
-  await newTop('Моё 2');
-  const top1 = list.getByTestId('board-top-folder').filter({ hasText: 'Моё 1' });
-  const top2 = list.getByTestId('board-top-folder').filter({ hasText: 'Моё 2' });
+  // ---- Groups, no folder groups (CBF-265): placements among them, a drag never touches the star.
   const placedIn = (name: string) => rec(name)?.placed?.get(anna);
-  await drag(row('Операции'), top1, 'bottom');
-  await expect.poll(() => placedIn('Операции')?.folderId ?? '').not.toBe('');
-  const t1 = placedIn('Операции')?.folderId;
-  await drag(row('Операции'), top2, 'bottom');
-  await expect.poll(() => placedIn('Операции')?.folderId).not.toBe(t1);
-  await drag(row('Операции'), list.getByTestId('boards-all-section'), 'bottom');
-  await expect.poll(() => placedIn('Операции')?.folderId ?? 'x').toBe('');
-  await expect.poll(() => placedIn('Операции')?.categoryId ?? 'x').toBe('');
-  // Personal drag of the admin outside the mode: into the shared category for me only.
+  // The resting mark of a favourite stands in its group too; a plain board has none.
+  await row('Операции').hover();
+  await expect(row('Операции').getByTestId('board-fav-mark')).toHaveCount(1);
+  await row('Маркетинг').hover();
+  await expect(row('Маркетинг').getByTestId('board-fav-mark')).toHaveCount(0);
+  // Personal drag of the admin outside the mode: into the shared category for me only. The
+  // placement leaves the star alone (CBF-265): «Операции» stays in «Избранное».
   await drag(row('Операции'), cat('Продвижение'), 'bottom');
   await expect.poll(() => placedIn('Операции')?.categoryId).toBe(promo.id);
   expect(rec('Операции')?.board.categoryId ?? '').toBe('');
+  await expect(favRow('Операции')).toHaveCount(1);
+  // Back to the boards without a category.
+  await drag(row('Операции'), list.getByTestId('boards-all-section'), 'bottom');
+  await expect.poll(() => placedIn('Операции')?.categoryId ?? 'x').toBe('');
+  // «В группу ›» names no folder: the menu holds the boards without a category, the categories
+  // and the star into a new folder of «Избранное» — that one stars the board (CBF-265).
+  await more(row('Операции'));
+  await win.getByTestId('board-move-group').click();
+  await expect(win.getByTestId('board-move-group-menu').locator('[role=menuitem]')).toHaveText([/Без категории/, /Продвижение/, /Пустая/, /В новую папку избранного/]);
+  await win.getByTestId('board-move-new-fav-folder').click();
+  await win.getByTestId('board-folder-new-name').fill('Моё');
+  await win.getByTestId('board-folder-new-name').press('Enter');
+  const favFolder = list.getByTestId('board-folder').filter({ hasText: 'Моё' });
+  await expect(favFolder).toHaveCount(1);
+  await expect(favRow('Операции')).toHaveCount(1);
+  await expect.poll(() => rec('Операции')?.favorites?.get(anna)).toBeGreaterThanOrEqual(0);
+  // The star does not touch my placements (CBF-265): «Операции» is still without a category.
+  await expect.poll(() => placedIn('Операции')?.categoryId ?? 'x').toBe('');
+  // The folder keeps the board while it is starred; unstar removes it from the folder too.
+  const fid = await favFolder.getAttribute('data-fav-folder');
+  await expect.poll(() => rec('Операции')?.favFolder?.get(anna)).toBe(fid);
+  await favRow('Операции').click({ button: 'right' });
+  await win.getByTestId('board-context').getByTestId('board-fav-item').click();
+  await expect(favRow('Операции')).toHaveCount(0);
+  await expect.poll(() => rec('Операции')?.favFolder?.get(anna)).toBeUndefined();
+  await more(favFolder, 'board-folder-more');
+  await win.getByTestId('folder-delete').click();
+  await win.getByRole('button', { name: 'Удалить' }).click();
+  await expect(favFolder).toHaveCount(0);
+  await away();
 
   // ---- «Изменить общий порядок»: the banner, a drag changes the shared layout, «Готово» leaves.
   await more(cat('Продвижение'), 'board-category-more');
   await win.getByTestId('boards-edit-shared').click();
   await expect(win.getByTestId('boards-shared-edit')).toBeVisible();
-  await expect(list.getByTestId('board-top-folder')).toHaveCount(0);
   await expect(list.getByTestId('boards-fav-section')).toHaveCount(0);
   await drag(row('Тихая'), cat('Продвижение'), 'bottom');
   await expect.poll(() => rec('Тихая')?.board.categoryId).toBe(promo.id);
@@ -6812,7 +7279,6 @@ test('boards-list-interactions', async ({ open, win, mock }) => {
   await expect.poll(() => mock.boards.categoriesOf(ws).map((c) => c.name).join()).not.toBe(posBefore.join());
   await win.getByTestId('boards-shared-edit-done').click();
   await expect(win.getByTestId('boards-shared-edit')).toHaveCount(0);
-  await expect(list.getByTestId('board-top-folder')).toHaveCount(2);
   await more(cat('Пустая'), 'board-category-more');
   await expect(win.getByTestId('category-up')).toHaveCount(0); // outside the mode «Выше / Ниже» is mine (group-up)
   await expect(win.getByTestId('board-category-menu').getByTestId('group-up')).toBeVisible();
@@ -6852,7 +7318,6 @@ test('boards-list-interactions', async ({ open, win, mock }) => {
   await parity(list.getByTestId('boards-fav-section'), 'boards-fav-section-more', 'boards-fav-section-menu', 'boards-fav-section-context');
   await parity(list.getByTestId('boards-all-section'), 'boards-all-section-more', 'boards-all-section-menu', 'boards-all-section-context');
   await parity(cat('Продвижение'), 'board-category-more', 'board-category-menu', 'board-category-context');
-  await parity(top1, 'board-top-folder-more', 'board-top-folder-menu', 'board-folder-context');
   await more(list.getByTestId('boards-fav-section'), 'boards-fav-section-more');
   await win.getByTestId('boards-fav-new-folder').click();
   await list.getByTestId('board-folder-new-name').fill('Папка В');
@@ -6872,7 +7337,6 @@ test('boards-list-interactions', async ({ open, win, mock }) => {
     [list.getByTestId('boards-fav-section'), 'boards-fav-toggle'],
     [list.getByTestId('boards-all-section'), 'boards-all-toggle'],
     [cat('Продвижение'), 'board-category-toggle'],
-    [top1, 'board-folder-toggle'],
   ];
   for (const [g, toggle] of groups) {
     await g.getByTestId(toggle).click();
@@ -7171,6 +7635,8 @@ test('boards-header', async ({ open, win, mock, shot }) => {
   await win.mouse.move(0, 0);
   await checkpoint(shot, 'boards-header-workrow', { axe: false }); // the shell's axe debt (#373, 09-ui-backlog)
   // «Отображение»: the display kind first, then the display choices (grouping, sort, completion).
+  // CBF-306: the four kinds fit whole — a 2×2 grid of the popover's width (boards-kanban-display
+  // / boards-list-display carry the open popover's shot).
   await win.getByTestId('display-menu').click();
   await expect(win.getByTestId('display-popover').getByTestId('view-switch')).toBeVisible();
   await win.getByTestId('view-list').click();
@@ -7872,3 +8338,4 @@ test('chat-inline-buttons', async ({ open, win, mock, shot }) => {
   await settle(win);
   await checkpoint(shot, 'chat-inline-buttons');
 });
+

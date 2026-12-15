@@ -171,6 +171,7 @@ var identityRoutes = map[string]identityScope{
 	"DELETE /api/rooms/{id}/recordings/{rid}":                                           scopeRoom,
 	"DELETE /api/sticker-packs/{id}":                                                    scopePack,
 	"DELETE /api/stickers/{id}":                                                         scopeSticker,
+	"DELETE /api/tasks/{id}/git-links/{link}":                                           scopeTask,
 	"DELETE /api/tasks/{id}/relations":                                                  scopeTask,
 	"DELETE /api/tasks/{id}/watchers":                                                   scopeTask,
 	"DELETE /api/users/{id}/note":                                                       scopeGlobal,
@@ -235,6 +236,7 @@ var identityRoutes = map[string]identityScope{
 	"GET /api/me/blocked-bots":                                            scopeGlobal,
 	"GET /api/me/caldav":                                                  scopeGlobal,
 	"GET /api/me/events/today":                                            scopeAggregate,
+	"GET /api/me/events/by-uid":                                           scopeAggregate,
 	"GET /api/me/external-events":                                         scopeGlobal,
 	"GET /api/me/mentions":                                                scopeAggregate,
 	"GET /api/me/sessions":                                                scopeGlobal,
@@ -254,6 +256,10 @@ var identityRoutes = map[string]identityScope{
 	"GET /api/rooms/{id}/messages/{messageId}":                            scopeRoom,
 	"GET /api/rooms/{id}/messages/{messageId}/readers":                    scopeRoom,
 	"GET /api/rooms/{id}/pins":                                            scopeRoom,
+	"GET /api/rooms/{id}/threads/{rootId}":                                scopeRoom,      // ADR-0192
+	"PUT /api/rooms/{id}/threads/{rootId}/read":                           scopeRoom,      // ADR-0192 §2
+	"PUT /api/rooms/{id}/threads/{rootId}/subscription":                   scopeRoom,      // ADR-0192 §2
+	"GET /api/me/threads":                                                 scopeAggregate, // ADR-0192 §2: rooms seen now
 	"GET /api/rooms/{id}/recordings/{rid}/transcript":                     scopeRoom,
 	"GET /api/sticker-packs/{id}":                                         scopePack,
 	"GET /api/t/{key}":                                                    scopeAggregate,
@@ -489,6 +495,7 @@ var identityRoutes = map[string]identityScope{
 	"PUT /api/tasks/{id}/approvers":                                       scopeTask,
 	"PUT /api/tasks/{id}/assignees":                                       scopeTask,
 	"PUT /api/tasks/{id}/read":                                            scopeTask,
+	"GET /api/tasks/{id}/keys":                                            scopeTask,
 	"PUT /api/tasks/{id}/relations":                                       scopeTask,
 	"PUT /api/tasks/{id}/subscription":                                    scopeTask,
 	"PUT /api/tasks/{id}/watchers":                                        scopeTask,
